@@ -13,7 +13,7 @@ from gym_quadruped.quadruped_env import QuadrupedEnv
 from gym_quadruped.utils.mujoco.visual import render_sphere, render_vector
  
 import mpx.utils.mpc_wrapper as mpc_wrapper
-import mpx.config.config_aliengo as config
+import mpx.config.config_go2 as config
 
 from timeit import default_timer as timer
 # Set GPU device for JAX
@@ -21,8 +21,8 @@ from timeit import default_timer as timer
 # jax.default_device(gpu_device)
  
 # Define robot and scene parameters
-robot_name = "aliengo"   # "aliengo", "mini_cheetah", "go2", "hyqreal", ...
-scene_name = "random_boxes"
+robot_name = "go2"   # "aliengo", "mini_cheetah", "go2", "hyqreal", ...
+scene_name = "flat"
 robot_feet_geom_names = dict(FR='FR',FL='FL', RR='RR' , RL='RL')
 robot_leg_joints = dict(FR=['FR_hip_joint', 'FR_thigh_joint', 'FR_calf_joint', ],
                         FL=['FL_hip_joint', 'FL_thigh_joint', 'FL_calf_joint', ],
@@ -45,6 +45,8 @@ obs = env.reset(random=False)
 # Define the MPC wrapper
 mpc = mpc_wrapper.MPCControllerWrapper(config)
 env.mjData.qpos = jnp.concatenate([config.p0, config.quat0,config.q0])
+env.mjData.qvel[:] = 0.0
+mujoco.mj_forward(env.mjModel, env.mjData)
 env.render()
 ids = []
 # for i in range(8):
@@ -53,7 +55,7 @@ ids = []
 #               np.zeros(3),
 #               0.1,
 #               np.array([1, 0, 0, 1])))
-counter = 0
+counter = 0 # Simulation step counter
 # Main simulation loop
 tau = jnp.zeros(config.n_joints)
 tau_old = jnp.zeros(config.n_joints)
@@ -84,6 +86,9 @@ while env.viewer.is_running():
         
         contact = np.array([contact_temp[robot_feet_geom_names[leg]] for leg in ['FL','FR','RL','RR']])
 
+        total_cmd = np.linalg.norm(ref_base_lin_vel[:2]) + abs(ref_base_ang_vel[2])
+        mpc.duty_factor = 1.0 if total_cmd < 0.05 else 0.5
+
         if counter != 0:
             for i in range(delay):
                 qpos = env.mjData.qpos.copy()
@@ -96,7 +101,10 @@ while env.viewer.is_running():
         start = timer()
         tau, q, dq = mpc.run(qpos,qvel,input,contact)   
         stop = timer()
-        print("Time taken for MPC: ", stop-start)   
+        #print("Time taken for MPC: ", stop-start)
+        print("ref vel: ", ref_base_lin_vel)
+        print("ref ang vel: ", ref_base_ang_vel)
+        print("torque: ", jnp.round(tau).astype(int))
 
         stop = timer()
         # for i in range(4):

@@ -46,7 +46,8 @@ def reference_generator(use_terrain_estimator,N,dt,n_joints,n_contact,mass,foot0
     yaw = jnp.arctan2(2*(quat[0]*quat[3] + quat[1]*quat[2]), 1 - 2*(quat[2]*quat[2] + quat[3]*quat[3]))
     Ryaw = jnp.array([[jnp.cos(yaw), -jnp.sin(yaw), 0],[jnp.sin(yaw), jnp.cos(yaw), 0],[0, 0, 1]])
     proprio_height = input[6] + jnp.sum(liftoff[2::3])/n_contact
-    p = jnp.array([p[0], p[1], proprio_height])
+    position_ref_xy = input[7:9] if input.shape[0] >= 9 else p[:2]
+    p = jnp.array([position_ref_xy[0], position_ref_xy[1], proprio_height])
     if use_terrain_estimator:
         quat_ref = jnp.tile(terrain_orientation(liftoff,Ryaw), (N+1, 1))
     else:

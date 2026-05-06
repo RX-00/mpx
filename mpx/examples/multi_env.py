@@ -10,7 +10,7 @@ from mujoco import mjx
 import mujoco.viewer
 from timeit import default_timer as timer
 import mpx.utils.mpc_wrapper as mpc_wrapper
-import mpx.config.config_talos as config
+import mpx.config.config_go2 as config
 # from gym_quadruped.quadruped_env import QuadrupedEnv
 from gym_quadruped.utils.mujoco.visual import render_ghost_robot
 from functools import partial
@@ -23,7 +23,7 @@ jax.config.update("jax_compilation_cache_dir", "./jax_cache")
 
 # Simulation parameters
 n_env = 64
-sim_frequency = 500.0
+sim_frequency = 200.0
 mpc_frequency = config.mpc_frequency
 episode_length = 10.0  # seconds
 n_episodes = 10
@@ -32,7 +32,7 @@ offset_x = jnp.tile(jnp.arange(robots_per_row),(1,robots_per_row)).flatten()
 offset_y = jnp.tile(jnp.arange(robots_per_row),(robots_per_row,1)).T.flatten()
 offset = jnp.concatenate([offset_x[:, None], offset_y[:, None], jnp.zeros((n_env, 5 + config.n_joints))], axis=-1)
 # Build model and data
-model = mujoco.MjModel.from_xml_path(dir_path + '/../data/pal_talos/scene_motor.xml')
+model = mujoco.MjModel.from_xml_path(dir_path + '/../data/go2/scene_mjx.xml')
 data = mujoco.MjData(model)
 model.opt.timestep = 1/sim_frequency
 
@@ -62,7 +62,7 @@ mjx_contact_id = [mjx.name2id(mjx_model, mujoco.mjtObj.mjOBJ_GEOM, name)
 
 
 def _mjx_step(model, data, action):
-    tau_fb = -3 * (data.qvel[6:6+config.n_joints])
+    tau_fb = 10 * (config.q0 - data.qpos[7:7+config.n_joints]) - 2 * (data.qvel[6:6+config.n_joints])
     data = data.replace(ctrl=tau_fb + action)
     return mjx.step(model,data)
 
@@ -90,7 +90,7 @@ def set_random_command(n_env, limits, key):
 # Prepare initial batch data
 qpos0 = jnp.tile(jnp.concatenate([config.p0, config.quat0, config.q0]), (n_env, 1))
 batch_data = jax.vmap(lambda x: mjx_data.replace(qpos=x))(qpos0)
-command_limits = [(-0.2, 0.5), (-0.1, 0.1), (-0.3, 0.3)]
+command_limits = [(-0.25, 0.5), (-0.25, 0.25), (-0.5, 0.5)]
 rng_key = jax.random.PRNGKey(0)
 # Containers for collected data
 action = jnp.zeros((n_env, config.n_joints))

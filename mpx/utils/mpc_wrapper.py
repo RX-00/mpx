@@ -12,6 +12,40 @@ import numpy as np
 from mujoco.mjx._src.dataclasses import PyTreeNode 
 # Try to import torch for dlpack conversion, but continue if torch is not available
 from timeit import default_timer as timer
+
+
+def _maybe_apply_go2_sysid_joint_dynamics(
+    model: mujoco.MjModel,
+    *,
+    use_go2_sysid: bool = True,
+) -> None:
+    """Apply the repo-local Go2 sysID patch when available.
+
+    MPX is also usable as a standalone dependency, so keep this import lazy and
+    optional instead of introducing a hard package dependency at import time.
+    """
+    if not use_go2_sysid:
+        return
+
+    try:
+        from mpc_rl.envs.go2_sysid import (
+            apply_go2_sysid_joint_dynamics,
+            looks_like_go2_model,
+        )
+    except ImportError:
+        return
+
+    if looks_like_go2_model(model):
+        apply_go2_sysid_joint_dynamics(model)
+
+
+def _yaw_from_quat_wxyz(quat):
+    return np.arctan2(
+        2 * (quat[0] * quat[3] + quat[1] * quat[2]),
+        1 - 2 * (quat[2] * quat[2] + quat[3] * quat[3]),
+    )
+
+
 # MJX style class to store all the data needed for the MPC controller   
 class mpx_data(PyTreeNode):
 
@@ -27,7 +61,7 @@ class mpx_data(PyTreeNode):
     W : jnp.ndarray # Weight matrix for the MPC controller
     grf: jnp.ndarray
 class BatchedMPCControllerWrapper:
-    def __init__(self, config, n_env,limited_memory=False):
+    def __init__(self, config, n_env, limited_memory=False, use_go2_sysid=True):
         """
         Initializes the MPC controller wrapper.
 
@@ -41,6 +75,10 @@ class BatchedMPCControllerWrapper:
 
         self.n_env = n_env
         model = mujoco.MjModel.from_xml_path(config.model_path)
+        _maybe_apply_go2_sysid_joint_dynamics(
+            model,
+            use_go2_sysid=use_go2_sysid,
+        )
         data = mujoco.MjData(model)
         mujoco.mj_fwdPosition(model, data)
         robot_mass = data.qM[0]
@@ -192,7 +230,7 @@ class BatchedMPCControllerWrapper:
         return data
 
 class MPCControllerWrapper:
-    def __init__(self, config,limited_memory=False):
+    def __init__(self, config, limited_memory=False, use_go2_sysid=True):
         """
         Initializes the MPC controller wrapper.
 
@@ -205,6 +243,10 @@ class MPCControllerWrapper:
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
         self.model = mujoco.MjModel.from_xml_path(config.model_path)
+        _maybe_apply_go2_sysid_joint_dynamics(
+            self.model,
+            use_go2_sysid=use_go2_sysid,
+        )
         self.data = mujoco.MjData(self.model)
         mujoco.mj_fwdPosition(self.model, self.data)
         robot_mass = self.data.qM[0]
@@ -293,6 +335,8 @@ class MPCControllerWrapper:
         self.p_collision = np.zeros(3*config.n_contact)
         self.collision = [0,0,0,0]
         self.collision_cycle = np.zeros(config.n_contact)
+        self.position_ref_xy = np.array(config.p0[:2], dtype=float)
+        self.yaw_ref = float(_yaw_from_quat_wxyz(config.quat0))
 
     def run(self, qpos, qvel, input, contact):
         """
@@ -315,7 +359,9 @@ class MPCControllerWrapper:
         mujoco.mj_kinematics(self.model, self.data)
         foot_op = np.array([self.data.geom_xpos[self.contact_id[i]] for i in range(self.config.n_contact)]).flatten()
         #set initial state
+        input = np.array(input, dtype=float, copy=True)
         input[6] = self.robot_height
+        input_ref = np.concatenate([input, self.position_ref_xy])
 
         if self.config.grf_as_state:
             x0 = jnp.concatenate([qpos, qvel,foot_op,jnp.zeros(3*self.config.n_contact)])
@@ -327,7 +373,7 @@ class MPCControllerWrapper:
 
         # Update the timer state for the gait reference.
         des_contact , self.contact_time = self._timer_run(self.duty_factor,self.step_freq,self.contact_time,1/self.mpc_frequency)        
-        input = jnp.array(input)
+        input = jnp.array(input_ref)
         # Generate reference trajectory and additional MPC parameters.
         reference, parameter, self.liftoff = self._ref_gen(
             duty_factor = self.duty_factor,
@@ -341,6 +387,12 @@ class MPCControllerWrapper:
             contact = contact,
             clearence_speed = self.clearence_speed
         )
+        ref_lin_vel_xy = np.array([
+            np.cos(self.yaw_ref) * input_ref[0] - np.sin(self.yaw_ref) * input_ref[1],
+            np.sin(self.yaw_ref) * input_ref[0] + np.cos(self.yaw_ref) * input_ref[1],
+        ])
+        self.position_ref_xy = self.position_ref_xy + ref_lin_vel_xy / self.mpc_frequency
+        self.yaw_ref = self.yaw_ref + input_ref[5] / self.mpc_frequency
 
         # Execute the MPC optimization.
         X, U, V = self._solve(
@@ -381,6 +433,8 @@ class MPCControllerWrapper:
         self.U0 = jnp.tile(self.config.u_ref, (self.config.N, 1))
         self.X0 = jnp.tile(x0, (self.config.N + 1, 1))
         self.V0 = jnp.zeros((self.config.N + 1, self.config.n))
+        self.position_ref_xy = np.array(qpos[:2], dtype=float)
+        self.yaw_ref = float(_yaw_from_quat_wxyz(qpos[3:7]))
         print("MPC Controller Reset")
         return
 
