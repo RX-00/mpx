@@ -95,13 +95,24 @@ To inspect the paired-contact bound with the repository's Go2 rollout model:
 
 ```bash
 python mpx/examples/mjx_quad.py \
-  --gait=bound_hind_first \
+  --gait=bound_front_first \
   --duty-factor=0.5 \
-  --initial-vx=0.2 \
+  --step-frequency-hz=3.0 \
+  --step-height-m=0.03 \
+  --initial-vx=0.1 \
   --min-vx=0.0 \
-  --max-vx=0.5 \
+  --max-vx=0.1 \
   --max-yaw-rate=0.0
 ```
+
+This is the current narrow commissioning candidate: one 10-second matched-sysID
+diagnostic at 0.1 m/s completed without a fall or non-foot contact, and rendered
+inspection showed the beginning of paired front/rear bounding. A 60-second
+rendered run accumulated three safety resets, however. It is not durable,
+validated above 0.1 m/s, or free of torque saturation and tracking oscillation,
+and it has not passed the MPC-RL transition-parity gate. Do not widen the
+command bound or treat this visualization as accepted training data without
+rerunning the documented gates.
 
 The viewer hides collision primitives, uses a contrasting ground plane, and
 follows the robot. Up/Down changes forward velocity, Ctrl zeros the command,
