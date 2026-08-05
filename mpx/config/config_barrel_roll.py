@@ -7,7 +7,7 @@ import os
 from functools import partial
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
-model_path = os.path.abspath(os.path.join(dir_path, '..')) + '/data/aliengo/aliengo.xml'  # Path to the MuJoCo model XML file
+model_path = os.path.abspath(os.path.join(dir_path, '..')) + '/data/go2/go2_mjx.xml'  # Path to the MuJoCo model XML file
 # Joint names and related configuration
 # Contact frame names and body names for feet (or calves)
 contact_frame = ['FL', 'FR', 'RL', 'RR']
@@ -31,25 +31,25 @@ grf_as_state = True
 p0 = jnp.array([0, 0, 0.33])  # Initial position of the robot's base
 quat0 = jnp.array([1, 0, 0, 0])  # Initial orientation of the robot's base (quaternion)
 #alingo
-q0 = jnp.array([0.2, 0.8, -1.8, -0.2, 0.8, -1.8, 0.2, 0.8, -1.8, -0.2, 0.8, -1.8])  # Initial joint angles
+# q0 = jnp.array([0.2, 0.8, -1.8, -0.2, 0.8, -1.8, 0.2, 0.8, -1.8, -0.2, 0.8, -1.8])  # Initial joint angles
 q0_init = jnp.array([-0.2, 0.8, -1.8, -0.2, 0.8, -1.8, -0.2, 0.8, -1.8, -0.2, 0.8, -1.8])
 #go2       
-# q0 = jnp.array([0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8])  # Initial joint angles
+q0 = jnp.array([0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8])  # Initial joint angles
 
 #alingo
-p_legs0 = jnp.array([
-    0.27092872, 0.174, -0.31,  # Initial position of the front left leg
-    0.27092872, -0.174, -0.31, # Initial position of the front right leg
-   -0.20887128, 0.174, -0.31,  # Initial position of the rear left leg
-   -0.20887128, -0.174  , -0.31   # Initial position of the rear right leg
-])
-#go2
 # p_legs0 = jnp.array([
-#     0.192, 0.142, -0.27,  # Initial position of the front left leg
-#     0.192, -0.142, -0.27, # Initial position of the front right leg
-#    -0.195, 0.142, -0.27,  # Initial position of the rear left leg
-#    -0.195, -0.142, -0.27  # Initial position of the rear right leg
+#     0.27092872, 0.174, -0.31,  # Initial position of the front left leg
+#     0.27092872, -0.174, -0.31, # Initial position of the front right leg
+#    -0.20887128, 0.174, -0.31,  # Initial position of the rear left leg
+#    -0.20887128, -0.174  , -0.31   # Initial position of the rear right leg
 # ])
+#go2
+p_legs0 = jnp.array([
+    0.192, 0.142, -0.27,  # Initial position of the front left leg
+    0.192, -0.142, -0.27, # Initial position of the front right leg
+   -0.195, 0.142, -0.27,  # Initial position of the rear left leg
+   -0.195, -0.142, -0.27  # Initial position of the rear right leg
+])
 
 # Determine number of joints and contacts from the lists
 n_joints = 12  # Number of joints
