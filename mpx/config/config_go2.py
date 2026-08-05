@@ -48,7 +48,7 @@ u_ref = jnp.zeros(m)  # Reference controls (concatenated torques)
 
 # Cost matrices (diagonal matrices created using jnp.diag)
 Qp    = jnp.diag(jnp.array([0, 1e5, 1e4]))  # Cost matrix for position
-Qrot  = jnp.diag(jnp.array([5000, 50000, 5000]))  # Cost matrix for rotation (roll, pitch, yaw) - pitch raised to resist forward tilt at high speed [1000, 10000, 1000]
+Qrot  = jnp.diag(jnp.array([10000, 50000, 5000]))  # Cost matrix for rotation (roll, pitch, yaw) - pitch raised to resist forward tilt at high speed [1000, 10000, 1000]
 Qq    = jnp.diag(jnp.ones(n_joints)) * 1e-1 # Cost matrix for joint angles
 Qdp   = jnp.diag(jnp.array([1, 1, 1])) * 2e3  # Cost matrix for position derivatives
 Qomega= jnp.diag(jnp.array([1, 1, 1])) * 5e2  # Cost matrix for angular velocity - increased to dampen pitching/rolling rates
