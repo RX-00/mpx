@@ -6,6 +6,11 @@ import pytest
 
 from mpx.config import config_go2
 from mpx.config.gait_presets import GO2_CONTACT_ORDER, GO2_GAIT_PHASE_PRESETS
+from mpx.examples.mjx_quad import (
+    _clamp_keyboard_command,
+    _parser,
+    _validate_args,
+)
 from mpx.utils import mpc_utils
 from mpx.utils.mpc_wrapper import (
     BatchedMPCControllerWrapper,
@@ -196,3 +201,51 @@ def test_batched_wrapper_rejects_gait_overrides_explicitly():
             n_env=2,
             gait="bound_hind_first",
         )
+
+
+def test_interactive_demo_defaults_preserve_trot_and_training_speed_range():
+    args = _parser().parse_args([])
+
+    _validate_args(args)
+    assert args.gait == "trot"
+    assert args.duty_factor == 0.5
+    assert args.initial_vx == 0.0
+    assert (args.min_vx, args.max_vx) == (0.0, 0.5)
+
+
+def test_interactive_demo_accepts_bound_and_rejects_unsafe_cli_combinations():
+    bound_args = _parser().parse_args(
+        [
+            "--gait=bound_hind_first",
+            "--initial-vx=0.2",
+            "--headless",
+            "--duration-seconds=0.1",
+        ]
+    )
+    _validate_args(bound_args)
+
+    outside_range = _parser().parse_args(["--initial-vx=0.6"])
+    with pytest.raises(ValueError, match="initial-vx"):
+        _validate_args(outside_range)
+
+    unbounded_headless = _parser().parse_args(["--headless"])
+    with pytest.raises(ValueError, match="requires --duration-seconds"):
+        _validate_args(unbounded_headless)
+
+
+def test_interactive_demo_clamps_keyboard_commands():
+    env = SimpleNamespace(
+        _ref_base_lin_vel_H=np.array([0.9, 0.2, -0.1]),
+        _ref_base_ang_yaw_dot=2.0,
+    )
+
+    command = _clamp_keyboard_command(
+        env,
+        min_vx=0.0,
+        max_vx=0.5,
+        max_yaw_rate=1.0,
+    )
+
+    assert command == (0.5, 1.0)
+    np.testing.assert_array_equal(env._ref_base_lin_vel_H, [0.5, 0.0, 0.0])
+    assert env._ref_base_ang_yaw_dot == 1.0

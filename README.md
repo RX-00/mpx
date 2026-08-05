@@ -91,6 +91,29 @@ python mpx/examples/mjx_quad.py
 ## Use the keyboard's arrows to control the robot ##
 ```
 
+To inspect the paired-contact bound with the repository's Go2 rollout model:
+
+```bash
+python mpx/examples/mjx_quad.py \
+  --gait=bound_hind_first \
+  --duty-factor=0.5 \
+  --initial-vx=0.2 \
+  --min-vx=0.0 \
+  --max-vx=0.5
+```
+
+The viewer hides collision primitives, uses a contrasting ground plane, and
+follows the robot. Up/Down changes forward velocity, Left/Right changes yaw
+rate, Ctrl zeros the command, Space pauses, and Escape (or closing the window)
+exits. Commands are clamped to the printed bounds; the default 0--0.5 m/s
+range matches the current training range. The console prints the command,
+achieved forward velocity, exact first planned contact, measured contact, and
+solve time in contact order `[FL, FR, RL, RR]`.
+
+This example applies MPX feedforward plus joint feedback as torque directly.
+It is a controller visualization/diagnostic, not evidence that the current RL
+position-residual action interface can reproduce the trajectory.
+
 > **Note:**  
 The first time running the script it can take more than a minute to JIT the solver
 
