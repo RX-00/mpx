@@ -64,6 +64,18 @@ python mpx/examples/mjx_quad.py
 ## Use the keyboard's arrows to control the robot ##
 ```
 
+### Go2 barrel-roll smoke solve
+
+The barrel-roll example solves one finite offline Go2 plan and exits. It does
+not apply the Go2 sysID patch, because the MPC-injection task uses nominal
+dynamics.
+
+```bash
+python mpx/examples/barrel_roll.py
+```
+
+Pass `--render` to visualize the resulting state sequence after the solve.
+
 > **Note:**  
 The first time running the script it can take more than a minute to JIT the solver
 

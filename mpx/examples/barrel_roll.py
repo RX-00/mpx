@@ -10,6 +10,7 @@ jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 # jax.config.update("jax_persistent_cache_enable_xla_caches", "xla_gpu_per_fusion_autotune_cache_dir")
  
 import numpy as np
+import argparse
 from gym_quadruped.quadruped_env import QuadrupedEnv
 import copy
 from gym_quadruped.utils.mujoco.visual import render_sphere, render_vector,render_ghost_robot 
@@ -23,6 +24,10 @@ import time
 # gpu_device = jax.devices('gpu')[0]
 # jax.default_device(gpu_device)
  
+parser = argparse.ArgumentParser(description="Solve and optionally visualize a finite Go2 barrel-roll MPC plan.")
+parser.add_argument("--render", action="store_true", help="visualize the solved state sequence")
+args = parser.parse_args()
+
 # Define robot and scene parameters
 robot_name = "go2"   # "aliengo", "mini_cheetah", "go2", "hyqreal", ...
 scene_name = "flat"
@@ -46,16 +51,18 @@ env = QuadrupedEnv(robot=robot_name,
                    )
 obs = env.reset(random=False)
 # Define the MPC wrapper
-mpc = mpc_wrapper.MPCControllerWrapper(config)
+mpc = mpc_wrapper.MPCControllerWrapper(config, use_go2_sysid=False)
 env.mjData.qpos = jnp.concatenate([config.p0, config.quat0,config.q0])
-env.render()
+if args.render:
+    env.render()
 ids = []
-for i in range(4):
-     ids.append(render_vector(env.viewer,
-              np.zeros(3),
-              np.zeros(3),
-              0.1,
-              np.array([1, 0, 0, 1])))
+if args.render:
+    for i in range(4):
+         ids.append(render_vector(env.viewer,
+                  np.zeros(3),
+                  np.zeros(3),
+                  0.1,
+                  np.array([1, 0, 0, 1])))
      
 counter = 0
 # Main simulation loop
@@ -65,11 +72,15 @@ mpc_time = 0
 mpc.robot_height = config.robot_height
 mpc.reset(env.mjData.qpos.copy(),env.mjData.qvel.copy())
 
-X,U,reference,output  = mpc.runOffline(jnp.concatenate([config.p0, config.quat0,config.q0]),jnp.zeros(6+config.n_joints))
+X,U,reference,output = mpc.runOffline(
+    jnp.concatenate([config.p0, config.quat0,config.q0]),
+    jnp.zeros(6+config.n_joints),
+)
+print("offline diagnostics:", mpc.last_offline_diagnostics)
 
 import matplotlib.pyplot as plt
 iteration = 99
-while env.viewer.is_running():
+while args.render and env.viewer.is_running() and counter < len(X):
     env.mjData.qpos = X[counter,:7+config.n_joints]
     env.mjData.qvel = X[counter,7+config.n_joints:13+2*config.n_joints]
     if iteration < len(output):

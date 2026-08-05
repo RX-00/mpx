@@ -315,32 +315,32 @@ def whole_body_interface(model, mjx_model, contact_id, body_id,sim_frequency,Kp,
 
 @partial(jax.jit, static_argnums=(0,1,2,3))
 def reference_barell_roll(N,dt,n_joints,n_contact,foot0,q0):
-    t1 = 0.2
-    t2 = 0.2
-    t3 = 0.3
-    t4 = 0.1
+    # Keep the historic misspelled symbol; external users already import it.
+    from mpx.config import config_barrel_roll as barrel_config
+
+    t1 = barrel_config.INITIAL_STANCE_DURATION
+    t2 = barrel_config.LATERAL_SUPPORT_DURATION
+    t3 = barrel_config.FLIGHT_DURATION
+    t4 = barrel_config.LANDING_DURATION
     z_start = 0.4
     z_land = 0.28
     v_lateral = -0.25/(t2+t3)
     v0 = (z_land - z_start + 0.5*9.81*t3*t3)/t3 
     total_roll_time = t2+t3+t4
-    roll_speed = 2*3.14/total_roll_time
+    roll_speed = barrel_config.ROLL_DIRECTION_SIGN * 2 * jnp.pi / total_roll_time
     def z_position(t):
         return z_start - 0.5*9.81*t**2 + v0*t
     def z_speed(t):
         return -9.81*t + v0
     acc = v0/t2
-    print("v0", v0)
-    print("acc", acc)
-    #first part full stance 0.1s
+    # Initial full stance.
     n1 = int(t1/dt)
     p1 = jnp.tile(jnp.array([0,0,0.33]), (n1, 1))
-    p1 = p1.at[:,1].set(jnp.arange(n1)*dt*(v_lateral))
-    dp1 = jnp.tile(jnp.array([0,v_lateral,0]), (n1, 1))
+    dp1 = jnp.tile(jnp.array([0,0,0]), (n1, 1))
     contact1 = jnp.tile(jnp.array([1,1,1,1]), (n1, 1))
     quat1 = jnp.tile(jnp.array([1, 0, 0, 0]), (n1, 1))
     omega1 = jnp.tile(jnp.array([0, 0, 0]), (n1, 1))
-    #second part lateral support 0.2s
+    # Lateral support and push-off.
     n2 = int(t2/dt)
     p2 = jnp.tile(jnp.array([0,p1[-1,1],0.33]), (n2, 1))
     p2 = p2.at[:,2].set(0.5*jnp.arange(n2)*dt*jnp.arange(n2)*dt*acc + 0.33)
@@ -351,7 +351,7 @@ def reference_barell_roll(N,dt,n_joints,n_contact,foot0,q0):
     # for i in range(n2):
     #     p2 = p2.at[i,2].set(z_position(i*dt))
     #     dp2 = dp2.at[i,2].set(z_speed(i*dt))
-    #third part flying phase 0.4s
+    # Flight.
     n3 = int(t3/dt)
     p3 = jnp.tile(jnp.array([0,p2[-1,1],p2[-1,2]]), (n3, 1))
     p3 = p3.at[:,1].set(jnp.arange(n3)*dt*(v_lateral))
@@ -366,7 +366,7 @@ def reference_barell_roll(N,dt,n_joints,n_contact,foot0,q0):
     
     
     contact3 = jnp.tile(jnp.array([0,0,0,0]), (n3, 1))
-    #fourth part full stance 0.2s
+    # Landing.
     n4 = int(t4/dt)
     p4 = jnp.tile(jnp.array([0,p3[-1,1],z_land]), (n4, 1))
     dp4 = jnp.tile(jnp.array([0,0,0]), (n4, 1))

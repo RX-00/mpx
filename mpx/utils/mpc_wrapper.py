@@ -242,6 +242,8 @@ class MPCControllerWrapper:
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
+        if getattr(config, "reference", None) is mpc_utils.reference_barell_roll:
+            config.validate_go2_model()
         self.model = mujoco.MjModel.from_xml_path(config.model_path)
         _maybe_apply_go2_sysid_joint_dynamics(
             self.model,
@@ -337,6 +339,7 @@ class MPCControllerWrapper:
         self.collision_cycle = np.zeros(config.n_contact)
         self.position_ref_xy = np.array(config.p0[:2], dtype=float)
         self.yaw_ref = float(_yaw_from_quat_wxyz(config.quat0))
+        self.last_offline_diagnostics = None
 
     def run(self, qpos, qvel, input, contact):
         """
@@ -480,6 +483,7 @@ class MPCControllerWrapper:
         max_iter = 100
         last_cost = 1e10
         i = 0
+        solve_started = timer()
         output = []
         output.append((self.X0))
         while not _exit:
@@ -514,10 +518,20 @@ class MPCControllerWrapper:
             print("{:<10d} {:<20.5f} {:<20.5f} {:<20.5f}".format(i, l2_cost, np.sum(c*c), stop-start))
             i += 1
 
-            if i > max_iter:
+            if i >= max_iter:
                 _exit = True
             if last_cost - l2_cost < 1e-3 and np.sum(c*c) < 1e-5:
                 _exit = True
             last_cost = l2_cost
 
+        self.last_offline_diagnostics = {
+            "iterations": int(i),
+            "final_objective_norm_sq": float(l2_cost),
+            "final_constraint_norm_sq": float(np.sum(c * c)),
+            "finite": bool(
+                np.isfinite(np.asarray(self.X0)).all()
+                and np.isfinite(np.asarray(self.U0)).all()
+            ),
+            "elapsed_seconds": float(timer() - solve_started),
+        }
         return self.X0, self.U0, reference, output

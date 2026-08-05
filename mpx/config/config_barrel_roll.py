@@ -7,15 +7,27 @@ import os
 from functools import partial
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
-model_path = os.path.abspath(os.path.join(dir_path, '..')) + '/data/go2/go2_mjx.xml'  # Path to the MuJoCo model XML file
-# Joint names and related configuration
-# Contact frame names and body names for feet (or calves)
+model_path = os.path.abspath(os.path.join(dir_path, '..')) + '/data/go2/go2_mjx.xml'
+
+# Fixed one-shot Go2 barrel-roll schedule. Keep this in sync with the root
+# task contract.
+INITIAL_STANCE_DURATION = 0.20
+LATERAL_SUPPORT_DURATION = 0.20
+FLIGHT_DURATION = 0.30
+LANDING_DURATION = 0.10
+FINAL_STANCE_DURATION = 0.20
+HORIZON_DURATION = 1.00
+ROLL_START_TIME = INITIAL_STANCE_DURATION
+ROLL_END_TIME = INITIAL_STANCE_DURATION + LATERAL_SUPPORT_DURATION + FLIGHT_DURATION + LANDING_DURATION
+ROLL_DIRECTION_SIGN = 1.0
+
+# Go2 contact frame names and calf bodies.
 contact_frame = ['FL', 'FR', 'RL', 'RR']
 body_name = ['FL_calf', 'FR_calf', 'RL_calf', 'RR_calf']
 
 # Time and stage parameters
 dt = 0.01  # Time step in seconds
-N = 100         # Number of stages
+N = 100         # Number of controls; the reference contains N + 1 states.
 mpc_frequency = 50  # Frequency of MPC updates in Hz
 
 # Timer values (make sure the values match your intended configuration)
@@ -27,23 +39,11 @@ initial_height = 0.1  # Initial height of the robot's base in meters
 robot_height = 0.33  # Height of the robot's base in meters
 grf_as_state = True
 
-# Initial positions, orientations, and joint angles
+# Initial Go2 positions, orientations, and joint angles.
 p0 = jnp.array([0, 0, 0.33])  # Initial position of the robot's base
 quat0 = jnp.array([1, 0, 0, 0])  # Initial orientation of the robot's base (quaternion)
-#alingo
-# q0 = jnp.array([0.2, 0.8, -1.8, -0.2, 0.8, -1.8, 0.2, 0.8, -1.8, -0.2, 0.8, -1.8])  # Initial joint angles
-q0_init = jnp.array([-0.2, 0.8, -1.8, -0.2, 0.8, -1.8, -0.2, 0.8, -1.8, -0.2, 0.8, -1.8])
-#go2       
 q0 = jnp.array([0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8, 0, 0.9, -1.8])  # Initial joint angles
 
-#alingo
-# p_legs0 = jnp.array([
-#     0.27092872, 0.174, -0.31,  # Initial position of the front left leg
-#     0.27092872, -0.174, -0.31, # Initial position of the front right leg
-#    -0.20887128, 0.174, -0.31,  # Initial position of the rear left leg
-#    -0.20887128, -0.174  , -0.31   # Initial position of the rear right leg
-# ])
-#go2
 p_legs0 = jnp.array([
     0.192, 0.142, -0.27,  # Initial position of the front left leg
     0.192, -0.142, -0.27, # Initial position of the front right leg
@@ -90,3 +90,34 @@ reference = mpc_utils.reference_barell_roll
 # dynamics = mpc_dyn_model.quadruped_wb_dynamics_explicit_contact
 max_torque = 40
 min_torque = -40
+
+
+def validate_go2_model() -> None:
+    """Validate the named Go2 entities required by the barrel-roll path."""
+    import mujoco
+    import numpy as np
+
+    model = mujoco.MjModel.from_xml_path(model_path)
+    if (model.nq, model.nv, model.nu) != (19, 18, 12):
+        raise ValueError(f"expected Go2 nq/nv/nu=(19, 18, 12), got {(model.nq, model.nv, model.nu)}")
+    for name in contact_frame:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name) < 0:
+            raise ValueError(f"missing Go2 foot geom: {name}")
+    for name in body_name:
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name) < 0:
+            raise ValueError(f"missing Go2 calf body: {name}")
+    joint_names = (
+        "FL_hip_joint", "FL_thigh_joint", "FL_calf_joint", "FR_hip_joint",
+        "FR_thigh_joint", "FR_calf_joint", "RL_hip_joint", "RL_thigh_joint",
+        "RL_calf_joint", "RR_hip_joint", "RR_thigh_joint", "RR_calf_joint",
+    )
+    addresses = []
+    for name in joint_names:
+        joint_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        if joint_id < 0:
+            raise ValueError(f"missing Go2 joint: {name}")
+        addresses.append(int(model.jnt_qposadr[joint_id]))
+    if addresses != list(range(7, 19)):
+        raise ValueError(f"unexpected Go2 qpos joint order: {addresses}")
+    if np.asarray(q0).shape != (12,) or np.asarray(p_legs0).shape != (12,):
+        raise ValueError("Go2 q0/p_legs0 must both have 12 values")
