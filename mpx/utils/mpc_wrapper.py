@@ -2,13 +2,13 @@ import jax
 import jax.numpy as jnp
 from functools import partial
 import numpy as np
+from mpx.config.gait_presets import GO2_CONTACT_ORDER, get_go2_gait_phase
 import mpx.utils.mpc_utils as mpc_utils
 import mpx.utils.models as mpc_dyn_model
 import mpx.utils.objectives as mpc_objectives
 import mujoco
 from mujoco import mjx
 import mpx.primal_dual_ilqr.primal_dual_ilqr.optimizers as optimizers
-import numpy as np
 from mujoco.mjx._src.dataclasses import PyTreeNode 
 # Try to import torch for dlpack conversion, but continue if torch is not available
 from timeit import default_timer as timer
@@ -46,6 +46,76 @@ def _yaw_from_quat_wxyz(quat):
     )
 
 
+def _resolve_gait_parameters(
+    config,
+    *,
+    gait=None,
+    initial_phase=None,
+    duty_factor=None,
+    step_frequency_hz=None,
+    step_height_m=None,
+):
+    """Resolve and validate controller-owned gait parameters."""
+    if gait is not None and initial_phase is not None:
+        raise ValueError("Specify either gait or initial_phase, not both")
+
+    if gait is not None:
+        contact_order = tuple(config.contact_frame)
+        if contact_order != GO2_CONTACT_ORDER:
+            raise ValueError(
+                "Named Go2 gait presets require contact order "
+                f"{list(GO2_CONTACT_ORDER)}, got {list(contact_order)}"
+            )
+        phase_source = get_go2_gait_phase(gait)
+        gait_name = gait
+    elif initial_phase is not None:
+        phase_source = initial_phase
+        gait_name = "custom"
+    else:
+        phase_source = config.timer_t
+        gait_name = "config_default"
+
+    phase = np.asarray(phase_source, dtype=float)
+    expected_shape = (int(config.n_contact),)
+    if phase.shape != expected_shape:
+        raise ValueError(
+            f"initial_phase must have shape {expected_shape}, got {phase.shape}"
+        )
+    if not np.all(np.isfinite(phase)):
+        raise ValueError("initial_phase must contain only finite values")
+    if np.any(phase < 0.0) or np.any(phase >= 1.0):
+        raise ValueError("initial_phase values must be in the normalized range [0, 1)")
+
+    resolved_duty_factor = float(
+        config.duty_factor if duty_factor is None else duty_factor
+    )
+    resolved_step_frequency_hz = float(
+        config.step_freq if step_frequency_hz is None else step_frequency_hz
+    )
+    resolved_step_height_m = float(
+        config.step_height if step_height_m is None else step_height_m
+    )
+
+    if not np.isfinite(resolved_duty_factor) or not (
+        0.0 < resolved_duty_factor <= 1.0
+    ):
+        raise ValueError("duty_factor must be finite and satisfy 0 < value <= 1")
+    if not np.isfinite(resolved_step_frequency_hz) or (
+        resolved_step_frequency_hz <= 0.0
+    ):
+        raise ValueError("step_frequency_hz must be finite and positive")
+    if not np.isfinite(resolved_step_height_m) or resolved_step_height_m < 0.0:
+        raise ValueError("step_height_m must be finite and non-negative")
+
+    return (
+        gait_name,
+        jnp.asarray(phase),
+        resolved_duty_factor,
+        resolved_step_frequency_hz,
+        resolved_step_height_m,
+    )
+
+
 # MJX style class to store all the data needed for the MPC controller   
 class mpx_data(PyTreeNode):
 
@@ -61,7 +131,20 @@ class mpx_data(PyTreeNode):
     W : jnp.ndarray # Weight matrix for the MPC controller
     grf: jnp.ndarray
 class BatchedMPCControllerWrapper:
-    def __init__(self, config, n_env, limited_memory=False, use_go2_sysid=True):
+    def __init__(
+        self,
+        config,
+        n_env,
+        limited_memory=False,
+        use_go2_sysid=True,
+        *,
+        gait=None,
+        initial_phase=None,
+        duty_factor=None,
+        step_frequency_hz=None,
+        step_height_m=None,
+        enable_planned_contact_diagnostics=False,
+    ):
         """
         Initializes the MPC controller wrapper.
 
@@ -72,6 +155,30 @@ class BatchedMPCControllerWrapper:
         jax.config.update("jax_compilation_cache_dir", "./jax_cache")
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+
+        if any(
+            value is not None
+            for value in (
+                gait,
+                initial_phase,
+                duty_factor,
+                step_frequency_hz,
+                step_height_m,
+            )
+        ) or enable_planned_contact_diagnostics:
+            raise NotImplementedError(
+                "BatchedMPCControllerWrapper does not support gait overrides or "
+                "planned-contact diagnostics; use MPCControllerWrapper for the "
+                "instance-owned gait API"
+            )
+
+        (
+            self.gait_name,
+            self.initial_phase,
+            self.duty_factor,
+            self.step_freq,
+            self.step_height,
+        ) = _resolve_gait_parameters(config)
 
         self.n_env = n_env
         model = mujoco.MjModel.from_xml_path(config.model_path)
@@ -138,10 +245,10 @@ class BatchedMPCControllerWrapper:
     def make_data(self):
         return mpx_data(
             dt = self.config.dt,
-            duty_factor = self.config.duty_factor,
-            step_freq = self.config.step_freq,
-            step_height = self.config.step_height,
-            contact_time = self.config.timer_t,
+            duty_factor = self.duty_factor,
+            step_freq = self.step_freq,
+            step_height = self.step_height,
+            contact_time = self.initial_phase.copy(),
             liftoff = jnp.zeros(3*self.config.n_contact),
             X0 = jnp.tile(self.initial_state, (self.config.N + 1, 1)),
             U0 = jnp.tile(self.config.u_ref, (self.config.N, 1)),
@@ -211,7 +318,7 @@ class BatchedMPCControllerWrapper:
         """
         Resets the MPC controller state."
         """
-        contact_time = self.config.timer_t
+        contact_time = self.initial_phase.copy()
         liftoff = foot
         if self.config.grf_as_state:
             initial_state = jnp.concatenate([qpos,qvel,foot,jnp.zeros(3*self.config.n_contact)])
@@ -230,7 +337,19 @@ class BatchedMPCControllerWrapper:
         return data
 
 class MPCControllerWrapper:
-    def __init__(self, config, limited_memory=False, use_go2_sysid=True):
+    def __init__(
+        self,
+        config,
+        limited_memory=False,
+        use_go2_sysid=True,
+        *,
+        gait=None,
+        initial_phase=None,
+        duty_factor=None,
+        step_frequency_hz=None,
+        step_height_m=None,
+        enable_planned_contact_diagnostics=False,
+    ):
         """
         Initializes the MPC controller wrapper.
 
@@ -241,6 +360,25 @@ class MPCControllerWrapper:
         jax.config.update("jax_compilation_cache_dir", "./jax_cache")
         jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+
+        (
+            self.gait_name,
+            self.initial_phase,
+            self.duty_factor,
+            self.step_freq,
+            self.step_height,
+        ) = _resolve_gait_parameters(
+            config,
+            gait=gait,
+            initial_phase=initial_phase,
+            duty_factor=duty_factor,
+            step_frequency_hz=step_frequency_hz,
+            step_height_m=step_height_m,
+        )
+        self.enable_planned_contact_diagnostics = bool(
+            enable_planned_contact_diagnostics
+        )
+        self._last_planned_contact_schedule = None
 
         self.model = mujoco.MjModel.from_xml_path(config.model_path)
         _maybe_apply_go2_sysid_joint_dynamics(
@@ -293,7 +431,7 @@ class MPCControllerWrapper:
         self._timer_run = jax.jit(mpc_utils.timer_run)
 
 
-        self.contact_time = config.timer_t
+        self.contact_time = self.initial_phase.copy()
         self.liftoff = config.p_legs0.copy()
 
         self.tau = jnp.zeros(config.n_joints)
@@ -323,9 +461,6 @@ class MPCControllerWrapper:
         update_and_extract = partial(update_and_extract_helper,self.config.n_joints,self.shift)
         self.update_and_extract = jax.jit(update_and_extract)
 
-        self.duty_factor = config.duty_factor
-        self.step_freq = config.step_freq
-        self.step_height = config.step_height
         self.robot_height = config.initial_height
         self.tau0 = np.zeros(config.n_joints)
         self.start_time = 0
@@ -337,6 +472,29 @@ class MPCControllerWrapper:
         self.collision_cycle = np.zeros(config.n_contact)
         self.position_ref_xy = np.array(config.p0[:2], dtype=float)
         self.yaw_ref = float(_yaw_from_quat_wxyz(config.quat0))
+
+    @property
+    def gait_parameters(self):
+        """Return a copy of the effective instance-owned gait parameters."""
+        return {
+            "gait_name": self.gait_name,
+            "initial_phase": np.asarray(self.initial_phase).copy(),
+            "duty_factor": self.duty_factor,
+            "step_frequency_hz": self.step_freq,
+            "step_height_m": self.step_height,
+        }
+
+    @property
+    def planned_contact_schedule(self):
+        """Return the exact contact schedule passed to the most recent solve."""
+        if not self.enable_planned_contact_diagnostics:
+            raise RuntimeError(
+                "Planned-contact diagnostics are disabled; construct the controller "
+                "with enable_planned_contact_diagnostics=True"
+            )
+        if self._last_planned_contact_schedule is None:
+            return None
+        return self._last_planned_contact_schedule.copy()
 
     def run(self, qpos, qvel, input, contact):
         """
@@ -387,6 +545,10 @@ class MPCControllerWrapper:
             contact = contact,
             clearence_speed = self.clearence_speed
         )
+        if self.enable_planned_contact_diagnostics:
+            self._last_planned_contact_schedule = np.asarray(
+                parameter, dtype=np.int8
+            ).copy()
         ref_lin_vel_xy = np.array([
             np.cos(self.yaw_ref) * input_ref[0] - np.sin(self.yaw_ref) * input_ref[1],
             np.sin(self.yaw_ref) * input_ref[0] + np.cos(self.yaw_ref) * input_ref[1],
@@ -428,7 +590,8 @@ class MPCControllerWrapper:
             x0 = jnp.concatenate([qpos, qvel,foot_op.flatten(),jnp.zeros(3*self.config.n_contact)])
         else:
             x0 = jnp.concatenate([qpos, qvel,foot_op.flatten()])
-        self.contact_time = self.config.timer_t
+        self.contact_time = self.initial_phase.copy()
+        self._last_planned_contact_schedule = None
         self.liftoff = foot_op.flatten()
         self.U0 = jnp.tile(self.config.u_ref, (self.config.N, 1))
         self.X0 = jnp.tile(x0, (self.config.N + 1, 1))

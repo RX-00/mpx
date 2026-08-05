@@ -35,6 +35,33 @@ The solver is wrapped by the `MPCControllerWrapper` class, and all the settings 
 > If you want to solve multiple MPC in parallel, use `BatchedMPCControllerWrapper` look at the examples/multi_env.py
 > `MPCControllerWrapper` and `BatchedMPCControllerWrapper` are designed to use the whole body model, if you want to use the srbd model, use `mpc_wrapper_srbd.py`; look at examples/srbd_quad.py
 
+### Go2 gait overrides
+
+`MPCControllerWrapper` accepts instance-owned Go2 gait settings without
+modifying `config_go2` globals:
+
+```python
+controller = MPCControllerWrapper(
+    config_go2,
+    gait="bound_hind_first",
+    duty_factor=0.5,
+    step_frequency_hz=2.0,
+    step_height_m=0.065,
+    enable_planned_contact_diagnostics=True,
+)
+```
+
+Named presets are `trot`, `bound_hind_first`, and `bound_front_first`. Their
+phase vectors use contact order `[FL, FR, RL, RR]`. Omitting every override
+retains the existing config-defined trot behavior. `reset()` restores the
+selected initial phase and leaves the other selected gait values unchanged.
+
+After `run()`, `controller.planned_contact_schedule` contains a copy of the
+exact horizon schedule supplied to that solve. Access requires the diagnostic
+flag above and does not change `run()`'s return signature. The batched wrapper
+currently rejects gait overrides and planned-contact diagnostics explicitly;
+it does not silently reinterpret them.
+
 ## Installation
 
 ### Clone the repo

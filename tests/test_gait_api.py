@@ -1,0 +1,198 @@
+from types import SimpleNamespace
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from mpx.config import config_go2
+from mpx.config.gait_presets import GO2_CONTACT_ORDER, GO2_GAIT_PHASE_PRESETS
+from mpx.utils import mpc_utils
+from mpx.utils.mpc_wrapper import (
+    BatchedMPCControllerWrapper,
+    MPCControllerWrapper,
+    _resolve_gait_parameters,
+)
+
+
+def _validation_config(**overrides):
+    values = {
+        "contact_frame": list(GO2_CONTACT_ORDER),
+        "n_contact": 4,
+        "timer_t": jnp.array(GO2_GAIT_PHASE_PRESETS["trot"]),
+        "duty_factor": 0.5,
+        "step_freq": 2.0,
+        "step_height": 0.065,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _contacts_over_cycle(phase, duty_factor):
+    timer = jnp.asarray(phase)
+    contacts = []
+    steps_per_cycle = int(round(1.0 / (config_go2.dt * config_go2.step_freq)))
+    for _ in range(steps_per_cycle):
+        contact, timer = mpc_utils.timer_run(
+            duty_factor, config_go2.step_freq, timer, config_go2.dt
+        )
+        contacts.append(np.asarray(contact, dtype=np.int8))
+    return np.asarray(contacts)
+
+
+@pytest.mark.parametrize(
+    ("gait", "expected_first_contact"),
+    [
+        ("trot", [0, 1, 1, 0]),
+        ("bound_hind_first", [0, 0, 1, 1]),
+        ("bound_front_first", [1, 1, 0, 0]),
+    ],
+)
+def test_go2_phase_presets_map_to_expected_contact_order(
+    gait, expected_first_contact
+):
+    _, phase, duty_factor, step_frequency_hz, _ = _resolve_gait_parameters(
+        _validation_config(), gait=gait
+    )
+
+    contact, _ = mpc_utils.timer_run(
+        duty_factor, step_frequency_hz, phase, config_go2.dt
+    )
+
+    assert tuple(config_go2.contact_frame) == GO2_CONTACT_ORDER
+    np.testing.assert_array_equal(contact, expected_first_contact)
+
+
+def test_default_parameters_are_unchanged_trot_defaults():
+    default = _resolve_gait_parameters(_validation_config())
+    explicit_trot = _resolve_gait_parameters(_validation_config(), gait="trot")
+
+    assert default[0] == "config_default"
+    assert explicit_trot[0] == "trot"
+    np.testing.assert_array_equal(default[1], explicit_trot[1])
+    assert default[2:] == explicit_trot[2:]
+    np.testing.assert_array_equal(default[1], config_go2.timer_t)
+    assert default[2] == config_go2.duty_factor
+    assert default[3] == config_go2.step_freq
+    assert default[4] == config_go2.step_height
+
+
+@pytest.mark.parametrize("gait", ["bound_hind_first", "bound_front_first"])
+def test_bound_presets_keep_front_and_rear_pairs_synchronized(gait):
+    contacts = _contacts_over_cycle(GO2_GAIT_PHASE_PRESETS[gait], 0.5)
+
+    np.testing.assert_array_equal(contacts[:, 0], contacts[:, 1])
+    np.testing.assert_array_equal(contacts[:, 2], contacts[:, 3])
+    assert np.any(np.all(contacts == [1, 1, 0, 0], axis=1))
+    assert np.any(np.all(contacts == [0, 0, 1, 1], axis=1))
+
+
+@pytest.mark.parametrize("gait", ["bound_hind_first", "bound_front_first"])
+def test_bound_below_half_duty_factor_has_planned_flight(gait):
+    contacts = _contacts_over_cycle(GO2_GAIT_PHASE_PRESETS[gait], 0.45)
+
+    assert np.any(np.all(contacts == 0, axis=1))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"gait": "pace"}, "Unknown Go2 gait"),
+        (
+            {"gait": "trot", "initial_phase": [0.0, 0.0, 0.5, 0.5]},
+            "either gait or initial_phase",
+        ),
+        ({"initial_phase": [0.0, 0.5]}, "shape"),
+        ({"initial_phase": [0.0, 0.0, np.nan, 0.5]}, "finite"),
+        ({"initial_phase": [0.0, 0.0, -0.1, 0.5]}, r"\[0, 1\)"),
+        ({"initial_phase": [0.0, 0.0, 1.0, 0.5]}, r"\[0, 1\)"),
+        ({"duty_factor": 0.0}, "duty_factor"),
+        ({"duty_factor": 1.01}, "duty_factor"),
+        ({"duty_factor": np.nan}, "duty_factor"),
+        ({"step_frequency_hz": 0.0}, "step_frequency_hz"),
+        ({"step_frequency_hz": np.inf}, "step_frequency_hz"),
+        ({"step_height_m": -0.01}, "step_height_m"),
+        ({"step_height_m": np.nan}, "step_height_m"),
+    ],
+)
+def test_invalid_gait_parameters_are_rejected(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _resolve_gait_parameters(_validation_config(), **kwargs)
+
+
+def test_named_presets_reject_wrong_contact_order():
+    config = _validation_config(contact_frame=["FR", "FL", "RR", "RL"])
+
+    with pytest.raises(ValueError, match="contact order"):
+        _resolve_gait_parameters(config, gait="bound_hind_first")
+
+
+def test_selected_gait_survives_reset():
+    controller = MPCControllerWrapper(
+        config_go2,
+        gait="bound_hind_first",
+        duty_factor=0.45,
+        step_frequency_hz=1.8,
+        step_height_m=0.08,
+    )
+    qpos = np.concatenate([config_go2.p0, config_go2.quat0, config_go2.q0])
+    qvel = np.zeros(6 + config_go2.n_joints)
+    controller.contact_time = jnp.array([0.2, 0.2, 0.7, 0.7])
+
+    controller.reset(qpos, qvel)
+
+    np.testing.assert_array_equal(
+        controller.contact_time, GO2_GAIT_PHASE_PRESETS["bound_hind_first"]
+    )
+    assert controller.gait_parameters["gait_name"] == "bound_hind_first"
+    assert controller.duty_factor == 0.45
+    assert controller.step_freq == 1.8
+    assert controller.step_height == 0.08
+
+
+def test_planned_diagnostics_are_the_schedule_passed_to_solve():
+    controller = MPCControllerWrapper(
+        config_go2,
+        gait="bound_front_first",
+        enable_planned_contact_diagnostics=True,
+    )
+    captured = {}
+
+    def fake_solve(reference, parameter, weights, x0, x_warm, u_warm, v_warm):
+        del reference, weights, x0
+        captured["parameter"] = np.asarray(parameter, dtype=np.int8).copy()
+        return x_warm, u_warm, v_warm
+
+    controller._solve = fake_solve
+    qpos = np.concatenate([config_go2.p0, config_go2.quat0, config_go2.q0])
+    qvel = np.zeros(6 + config_go2.n_joints)
+    command = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, config_go2.robot_height])
+
+    controller.run(qpos, qvel, command, np.zeros(config_go2.n_contact))
+
+    np.testing.assert_array_equal(
+        controller.planned_contact_schedule, captured["parameter"]
+    )
+    np.testing.assert_array_equal(
+        controller.planned_contact_schedule[:, 0],
+        controller.planned_contact_schedule[:, 1],
+    )
+    np.testing.assert_array_equal(
+        controller.planned_contact_schedule[:, 2],
+        controller.planned_contact_schedule[:, 3],
+    )
+
+
+def test_planned_diagnostics_must_be_enabled():
+    controller = MPCControllerWrapper(config_go2)
+
+    with pytest.raises(RuntimeError, match="diagnostics are disabled"):
+        _ = controller.planned_contact_schedule
+
+
+def test_batched_wrapper_rejects_gait_overrides_explicitly():
+    with pytest.raises(NotImplementedError, match="does not support gait overrides"):
+        BatchedMPCControllerWrapper(
+            config_go2,
+            n_env=2,
+            gait="bound_hind_first",
+        )
