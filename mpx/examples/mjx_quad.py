@@ -83,8 +83,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-yaw-rate",
         type=float,
-        default=1.0,
-        help="Absolute keyboard yaw-rate limit in rad/s (default: 1.0)",
+        default=0.0,
+        help="Absolute keyboard yaw-rate limit in rad/s (default: 0, disabled)",
     )
     parser.add_argument(
         "--feedback-kp",
@@ -217,7 +217,13 @@ def _print_controls(args: argparse.Namespace, *, sysid_enabled: bool) -> None:
     print(f"  bounded vx range: [{args.min_vx:g}, {args.max_vx:g}] m/s")
     print(f"  matched Go2 sysID dynamics: {sysid_enabled}")
     print("  Up / Down: increase / decrease forward target")
-    print("  Left / Right: increase / decrease yaw-rate target")
+    if args.max_yaw_rate > 0.0:
+        print(
+            "  Left / Right: increase / decrease yaw-rate target "
+            f"within +/-{args.max_yaw_rate:g} rad/s"
+        )
+    else:
+        print("  Left / Right: yaw command disabled (use --max-yaw-rate to enable)")
     print("  Ctrl: zero velocity and yaw commands")
     print("  Space: pause/resume; Escape or close window: exit")
     print(f"  contact order: {list(CONTACT_ORDER)}")

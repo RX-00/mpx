@@ -211,6 +211,7 @@ def test_interactive_demo_defaults_preserve_trot_and_training_speed_range():
     assert args.duty_factor == 0.5
     assert args.initial_vx == 0.0
     assert (args.min_vx, args.max_vx) == (0.0, 0.5)
+    assert args.max_yaw_rate == 0.0
 
 
 def test_interactive_demo_accepts_bound_and_rejects_unsafe_cli_combinations():
