@@ -269,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
     total_step_count = 0
     solve_count = 0
     resets = 0
+    saturated_torque_elements = 0
+    total_torque_elements = 0
+    max_torque_overshoot = 0.0
     last_log_time = -np.inf
 
     try:
@@ -363,6 +366,15 @@ def main(argv: list[str] | None = None) -> int:
                 np.asarray(q_des) - qpos[7 : 7 + config.n_joints]
             ) - args.feedback_kd * qvel[6 : 6 + config.n_joints]
             requested_torque = np.asarray(tau_ff) + feedback
+            torque_overshoot = np.maximum(
+                np.maximum(torque_low - requested_torque, requested_torque - torque_high),
+                0.0,
+            )
+            saturated_torque_elements += int(np.count_nonzero(torque_overshoot))
+            total_torque_elements += int(requested_torque.size)
+            max_torque_overshoot = max(
+                max_torque_overshoot, float(np.max(torque_overshoot))
+            )
             applied_torque = np.clip(requested_torque, torque_low, torque_high)
             _, _, terminated, _, info = env.step(action=applied_torque)
             step_count += 1
@@ -403,6 +415,17 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Finished: sim_steps={total_step_count}, solves={solve_count}, "
         f"resets={resets}"
+    )
+    saturation_fraction = (
+        saturated_torque_elements / total_torque_elements
+        if total_torque_elements
+        else 0.0
+    )
+    print(
+        "Actuator-limit saturation: "
+        f"elements={saturated_torque_elements}/{total_torque_elements} "
+        f"fraction={saturation_fraction:.8f} "
+        f"max_overshoot={max_torque_overshoot:.8f} N*m"
     )
     return 0
 

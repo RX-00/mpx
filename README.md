@@ -108,7 +108,9 @@ rate, Ctrl zeros the command, Space pauses, and Escape (or closing the window)
 exits. Commands are clamped to the printed bounds; the default 0--0.5 m/s
 range matches the current training range. The console prints the command,
 achieved forward velocity, exact first planned contact, measured contact, and
-solve time in contact order `[FL, FR, RL, RR]`.
+solve time in contact order `[FL, FR, RL, RR]`. The final summary separately
+reports actuator-limit saturation count, fraction, and maximum requested-torque
+overshoot; this is distinct from clipping of the RL residual-action interface.
 
 This example applies MPX feedforward plus joint feedback as torque directly.
 It is a controller visualization/diagnostic, not evidence that the current RL
