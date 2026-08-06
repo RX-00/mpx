@@ -12,6 +12,17 @@ def penalty(constraint,alpha = 0.1,sigma = 5):
         log_barrier = -alpha*safe_log(constraint)
         return jnp.clip(jnp.where(constraint>sigma,log_barrier,quadratic_barrier+log_barrier),0,1e8)
 
+
+def actuator_limit_margins(tau, torque_limits=None):
+    """Return lower/upper torque margins in actuator order."""
+    tau = jnp.asarray(tau)
+    if torque_limits is None:
+        torque_limits = jnp.tile(jnp.array([-44.0, 44.0]), (tau.shape[0], 1))
+    torque_limits = jnp.asarray(torque_limits)
+    lower_margin = tau - torque_limits[:, 0]
+    upper_margin = torque_limits[:, 1] - tau
+    return jnp.stack((lower_margin, upper_margin), axis=1).reshape(-1)
+
 def quadruped_srbd_obj(n_contact,N,W,reference,x, u, t):
 
     p = x[:3]
@@ -74,7 +85,18 @@ def quadruped_srbd_hessian_gn(n_contact,W,reference,x, u, t):
     H_constraint = J_friction_cone(u).T@H_penalty@J_friction_cone(u)
     return J_x(x,u).T@W@J_x(x,u), J_u(x,u).T@W@J_u(x,u) + H_constraint, J_x(x,u).T@W@J_u(x,u)
 
-def quadruped_wb_obj(swing_tracking,n_joints,n_contact,N,W,reference,x, u, t):
+def quadruped_wb_obj(
+    swing_tracking,
+    n_joints,
+    n_contact,
+    N,
+    W,
+    reference,
+    x,
+    u,
+    t,
+    torque_limits=None,
+):
     
     p = x[:3]
     quat = x[3:7]
@@ -97,12 +119,9 @@ def quadruped_wb_obj(swing_tracking,n_joints,n_contact,N,W,reference,x, u, t):
     mu = 0.5
     friction_cone = mu*grf[2::3] - jnp.sqrt(jnp.square(grf[1::3]) + jnp.square(grf[::3]) + jnp.ones(n_contact)*1e-2)
     friction_cone = penalty(friction_cone)
-    torque_limits = jnp.array([
-        44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44,
-        44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44 ])
     #min grf 
     # min_force = grf[2::3] - jnp.ones(n_contact)*10
-    torque_limits = jnp.kron(jnp.eye(n_joints),(jnp.array([-1,1]))).T@tau+torque_limits + jnp.ones_like(torque_limits)*1e-2
+    torque_limit_margin = actuator_limit_margins(tau, torque_limits) + 1e-2
 
     joint_speed_limits = jnp.ones(2*n_joints)*10
     joint_speed_limits = jnp.kron(jnp.eye(n_joints),(jnp.array([-1,1]))).T@dq + joint_speed_limits + jnp.ones_like(joint_speed_limits)*1e-2
@@ -117,14 +136,24 @@ def quadruped_wb_obj(swing_tracking,n_joints,n_contact,N,W,reference,x, u, t):
                  (contact_map*(p_leg - p_leg_ref)).T @W[12+2*n_joints:12+2*n_joints+3*n_contact,12+2*n_joints:12+2*n_joints+3*n_contact]@ (contact_map*(p_leg - p_leg_ref))+ \
                  tau.T @ W[12+2*n_joints+3*n_contact:12+3*n_joints+3*n_contact,12+2*n_joints+3*n_contact:12+3*n_joints+3*n_contact] @ tau +\
                  (grf-grf_ref).T @ W[12+3*n_joints+3*n_contact:12+3*n_joints+6*n_contact,12+3*n_joints+3*n_contact:12+3*n_joints+6*n_contact] @ (grf-grf_ref) +\
-                 jnp.sum(penalty(torque_limits,1,1)) + jnp.sum(friction_cone*contact) + jnp.sum(penalty(joint_speed_limits,1,1))
+                 jnp.sum(penalty(torque_limit_margin,1,1)) + jnp.sum(friction_cone*contact) + jnp.sum(penalty(joint_speed_limits,1,1))
     term_cost = (p - p_ref).T @ W[:3,:3] @ (p - p_ref) + math.quat_sub(quat,quat_ref).T@W[3:6,3:6]@math.quat_sub(quat,quat_ref) + (q - q_ref).T @ W[6:6+n_joints,6:6+n_joints] @ (q - q_ref) +\
                  (dp - dp_ref).T @ W[6+n_joints:9+n_joints,6+n_joints:9+n_joints] @ (dp - dp_ref) + (omega - omega_ref).T @ W[9+n_joints:12+n_joints,9+n_joints:12+n_joints] @ (omega - omega_ref) + dq.T @ W[12+n_joints:12+2*n_joints,12+n_joints:12+2*n_joints] @ dq
 
 
     return jnp.where(t == N, 0.5 * term_cost, 0.5 * stage_cost)
 
-def quadruped_wb_hessian_gn(swing_tracking,n_joints,n_contact,W,reference,x, u, t):
+def quadruped_wb_hessian_gn(
+    swing_tracking,
+    n_joints,
+    n_contact,
+    W,
+    reference,
+    x,
+    u,
+    t,
+    torque_limits=None,
+):
 
     contact = reference[t,13+n_joints+3*n_contact:13+n_joints+4*n_contact]
 
@@ -168,10 +197,7 @@ def quadruped_wb_hessian_gn(swing_tracking,n_joints,n_contact,W,reference,x, u, 
         return friction_cone
     def torque_constraint(u):
         tau = u[:n_joints]
-        torque_limits = jnp.array([
-        44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44,
-        44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44 ])
-        return jnp.kron(jnp.eye(n_joints),(jnp.array([-1,1]))).T@tau+torque_limits + jnp.ones_like(torque_limits)*1e-2
+        return actuator_limit_margins(tau, torque_limits) + 1e-2
     def speed_constarint(x):
         dq = x[13+n_joints:13+2*n_joints]
         joint_speed_limits = jnp.ones(2*n_joints)*10

@@ -340,6 +340,27 @@ class MPCControllerWrapper:
         self.position_ref_xy = np.array(config.p0[:2], dtype=float)
         self.yaw_ref = float(_yaw_from_quat_wxyz(config.quat0))
         self.last_offline_diagnostics = None
+        self.last_barrel_roll_diagnostics = None
+        self._barrel_roll_phase_index = None
+
+        if getattr(config, "reference", None) is mpc_utils.reference_barell_roll:
+            reference, parameter = config.reference(
+                config.N + 1,
+                config.dt,
+                config.n_joints,
+                config.n_contact,
+                config.p_legs0,
+                config.q0,
+            )
+            self._barrel_roll_reference = jnp.asarray(reference)
+            self._barrel_roll_parameter = jnp.asarray(parameter)
+
+            def barrel_roll_model_evaluator(reference, parameter, x0, X, U):
+                cost = partial(self.cost, self.config.W, reference)
+                dynamics = partial(self.dynamics, parameter=parameter)
+                return optimizers.model_evaluator_helper(cost, dynamics, x0, X, U)
+
+            self._barrel_roll_model_evaluator = jax.jit(barrel_roll_model_evaluator)
 
     def run(self, qpos, qvel, input, contact):
         """
@@ -438,8 +459,171 @@ class MPCControllerWrapper:
         self.V0 = jnp.zeros((self.config.N + 1, self.config.n))
         self.position_ref_xy = np.array(qpos[:2], dtype=float)
         self.yaw_ref = float(_yaw_from_quat_wxyz(qpos[3:7]))
+        self._barrel_roll_phase_index = None
+        self.last_barrel_roll_diagnostics = None
         print("MPC Controller Reset")
         return
+
+    @staticmethod
+    def _shift_and_pad(trajectory, shift):
+        """Shift a fixed-size trajectory and repeat its terminal row."""
+        if shift <= 0:
+            return trajectory
+        return jnp.concatenate(
+            [trajectory[shift:], jnp.tile(trajectory[-1:], (shift, 1))],
+            axis=0,
+        )
+
+    def run_barrel_roll(
+        self, qpos, qvel, elapsed_time, *, iterations=1, replan=True
+    ):
+        """Run one phase-aware MPC update for the fixed barrel-roll schedule.
+
+        The returned control, joint-position, and joint-velocity segments cover
+        one 50 Hz control interval.  Unlike :meth:`run`, this method never calls
+        the generic gait reference generator.
+        """
+        if not hasattr(self, "_barrel_roll_reference"):
+            raise ValueError("run_barrel_roll requires the barrel-roll config")
+        if not np.isfinite(elapsed_time):
+            raise ValueError("elapsed_time must be finite")
+        if not isinstance(iterations, int) or iterations < 1:
+            raise ValueError("iterations must be a positive integer")
+        if not isinstance(replan, (bool, np.bool_)):
+            raise ValueError("replan must be boolean")
+        if self._barrel_roll_phase_index is None and not replan:
+            raise ValueError("the first barrel-roll update must replan")
+
+        qpos = np.asarray(qpos, dtype=float)
+        qvel = np.asarray(qvel, dtype=float)
+        if qpos.shape != (self.model.nq,) or qvel.shape != (self.model.nv,):
+            raise ValueError(
+                "measured state shape mismatch: "
+                f"expected qpos/qvel {(self.model.nq, self.model.nv)}, "
+                f"got {(qpos.shape, qvel.shape)}"
+            )
+        if not np.isfinite(qpos).all() or not np.isfinite(qvel).all():
+            raise ValueError("measured state must be finite")
+
+        phase_index = int(round(float(elapsed_time) / self.config.dt))
+        phase_index = int(np.clip(phase_index, 0, self.config.N))
+        aligned_time = phase_index * self.config.dt
+        if not np.isclose(float(elapsed_time), aligned_time, atol=1e-9):
+            raise ValueError(
+                f"elapsed_time must align with the {self.config.dt}s MPC grid"
+            )
+        if (
+            self._barrel_roll_phase_index is not None
+            and phase_index < self._barrel_roll_phase_index
+        ):
+            raise ValueError("barrel-roll phase cannot move backwards; call reset first")
+
+        self.data.qpos[:] = qpos
+        self.data.qvel[:] = qvel
+        mujoco.mj_kinematics(self.model, self.data)
+        foot_position = np.asarray(
+            [self.data.geom_xpos[contact_id] for contact_id in self.contact_id]
+        ).reshape(-1)
+        x0_parts = [qpos, qvel, foot_position]
+        if self.config.grf_as_state:
+            x0_parts.append(np.zeros(3 * self.config.n_contact))
+        x0 = jnp.asarray(np.concatenate(x0_parts))
+
+        reference = self._shift_and_pad(self._barrel_roll_reference, phase_index)
+        parameter = self._shift_and_pad(self._barrel_roll_parameter, phase_index)
+
+        if self._barrel_roll_phase_index is None:
+            # Keep the measured feet/GRFs from reset, but seed the body and joint
+            # portion with the phase-aligned maneuver reference.
+            reference_state_width = 13 + self.config.n_joints
+            self.X0 = self.X0.at[:, :reference_state_width].set(
+                reference[:, :reference_state_width]
+            )
+            warm_start_shift = 0
+        else:
+            warm_start_shift = phase_index - self._barrel_roll_phase_index
+            self.X0 = self._shift_and_pad(self.X0, warm_start_shift)
+            self.U0 = self._shift_and_pad(self.U0, warm_start_shift)
+            self.V0 = self._shift_and_pad(self.V0, warm_start_shift)
+
+        solve_started = timer()
+        X, U, V = self.X0, self.U0, self.V0
+        last_objective_norm_sq = np.inf
+        objective = None
+        constraint = None
+        iterations_run = 0
+        if replan:
+            for _ in range(iterations):
+                X, U, V = self._solve(
+                    reference,
+                    parameter,
+                    self.config.W,
+                    x0,
+                    X,
+                    U,
+                    V,
+                )
+                X.block_until_ready()
+                objective, constraint = self._barrel_roll_model_evaluator(
+                    reference, parameter, x0, X, U
+                )
+                constraint.block_until_ready()
+                iterations_run += 1
+                objective_norm_sq = float(np.asarray(objective) ** 2)
+                constraint_norm_sq = float(np.sum(np.asarray(constraint) ** 2))
+                if (
+                    last_objective_norm_sq - objective_norm_sq < 1e-3
+                    and constraint_norm_sq < 1e-5
+                ):
+                    break
+                last_objective_norm_sq = objective_norm_sq
+        else:
+            objective, constraint = self._barrel_roll_model_evaluator(
+                reference, parameter, x0, X, U
+            )
+            constraint.block_until_ready()
+
+        assert objective is not None and constraint is not None
+
+        self.X0, self.U0, self.V0 = X, U, V
+        self._barrel_roll_phase_index = phase_index
+        segment_nodes = self.shift
+        X_np = np.asarray(X)
+        U_np = np.asarray(U)
+        objective_np = np.asarray(objective)
+        constraint_np = np.asarray(constraint)
+        finite = bool(
+            np.isfinite(X_np).all()
+            and np.isfinite(U_np).all()
+            and np.isfinite(objective_np).all()
+            and np.isfinite(constraint_np).all()
+        )
+        self.last_barrel_roll_diagnostics = {
+            "iterations": iterations_run,
+            "iteration_limit": iterations if replan else 0,
+            "replanned": bool(replan),
+            "phase_index": phase_index,
+            "elapsed_time": aligned_time,
+            "warm_start_shift": warm_start_shift,
+            "final_objective_norm_sq": float(objective_np ** 2),
+            "final_constraint_norm_sq": float(np.sum(constraint_np ** 2)),
+            "finite": finite,
+            "solve_seconds": float(timer() - solve_started),
+        }
+
+        return {
+            "tau": U_np[:segment_nodes, : self.config.n_joints],
+            "q": X_np[1 : segment_nodes + 1, 7 : 7 + self.config.n_joints],
+            "dq": X_np[
+                1 : segment_nodes + 1,
+                13 + self.config.n_joints : 13 + 2 * self.config.n_joints,
+            ],
+            "X": X_np,
+            "U": U_np,
+            "reference": np.asarray(reference),
+            "parameter": np.asarray(parameter),
+            "diagnostics": self.last_barrel_roll_diagnostics.copy(),
+        }
 
     def runOffline(self, qpos, qvel):
         """

@@ -36,7 +36,19 @@ def quadruped_srbd_dynamics(mass, inertia,inertia_inv, dt, x, u, t,parameter):
 
     return x_next
 
-def quadruped_wb_dynamics(model, mjx_model, contact_id, body_id, n_joints, dt, x, u, t, parameter):
+def quadruped_wb_dynamics(
+    model,
+    mjx_model,
+    contact_id,
+    body_id,
+    n_joints,
+    dt,
+    x,
+    u,
+    t,
+    parameter,
+    torque_limits=None,
+):
     """
     Compute the whole-body dynamics of a quadruped robot using forward dynamics and contact forces.
 
@@ -55,6 +67,13 @@ def quadruped_wb_dynamics(model, mjx_model, contact_id, body_id, n_joints, dt, x
     Returns:
         jnp.ndarray: The updated state vector after applying dynamics and contact forces.
     """
+    # This custom dynamics path bypasses MuJoCo actuators, so actuator_ctrlrange
+    # is not applied automatically.  Clip here as well as at execution time to
+    # prevent the optimizer from planning with a stronger robot.
+    if torque_limits is not None:
+        torque_limits = jnp.asarray(torque_limits)
+        u = jnp.clip(u, torque_limits[:, 0], torque_limits[:, 1])
+
     # Create a new data object for the simulation
     mjx_data = mjx.make_data(model)
     # Update the position and velocity in the data object
@@ -96,15 +115,26 @@ def quadruped_wb_dynamics(model, mjx_model, contact_id, body_id, n_joints, dt, x
     # Compute the stabilization term
     baumgarte_term = -2 * alpha * g_dot
 
-    # Compute the inverse of the mass matrix projected onto the constraint Jacobian
+    # Compute the inverse of the mass matrix projected onto the constraint
+    # Jacobian.  Mask inactive rows before solving: solving the full four-foot
+    # system and zeroing forces afterward lets swing-foot constraints distort
+    # the declared support forces.
     JT_M_invJ = J.T @ jax.scipy.linalg.cho_solve((M, False), J)
     # Compute the right-hand side of the constraint force equation
     rhs = -J.T @ jax.scipy.linalg.cho_solve((M, False), tau - D) + baumgarte_term
-    # Solve for the ground reaction forces
-    cho_JT_M_invJ = jax.scipy.linalg.cho_factor(JT_M_invJ)
-    grf = jax.scipy.linalg.cho_solve(cho_JT_M_invJ, rhs)
-    # Apply the contact forces only to the legs that are in contact
-    grf = jnp.concatenate([grf[:3]*contact[0], grf[3:6]*contact[1], grf[6:9]*contact[2], grf[9:12]*contact[3]])
+    contact_dof_mask = jnp.repeat(contact, 3)
+    active_system = (
+        JT_M_invJ
+        * contact_dof_mask[:, None]
+        * contact_dof_mask[None, :]
+        + jnp.diag(1.0 - contact_dof_mask)
+    )
+    active_rhs = rhs * contact_dof_mask
+    cho_active_system = jax.scipy.linalg.cho_factor(active_system)
+    grf = (
+        jax.scipy.linalg.cho_solve(cho_active_system, active_rhs)
+        * contact_dof_mask
+    )
     # Update the velocity using the computed forces
     v = x[n_joints+7:13+2*n_joints] + jax.scipy.linalg.cho_solve((M, False), tau - D + J @ grf) * dt
     # Perform semi-implicit Euler integration to update the position and orientation

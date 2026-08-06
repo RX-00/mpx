@@ -318,83 +318,262 @@ def reference_barell_roll(N,dt,n_joints,n_contact,foot0,q0):
     # Keep the historic misspelled symbol; external users already import it.
     from mpx.config import config_barrel_roll as barrel_config
 
+    if N != barrel_config.N + 1:
+        raise ValueError("barrel-roll reference requires one node per control boundary")
+
     t1 = barrel_config.INITIAL_STANCE_DURATION
     t2 = barrel_config.LATERAL_SUPPORT_DURATION
     t3 = barrel_config.FLIGHT_DURATION
     t4 = barrel_config.LANDING_DURATION
-    z_start = 0.4
-    z_land = 0.28
-    v_lateral = -0.25/(t2+t3)
-    v0 = (z_land - z_start + 0.5*9.81*t3*t3)/t3 
-    total_roll_time = t2+t3+t4
-    roll_speed = barrel_config.ROLL_DIRECTION_SIGN * 2 * jnp.pi / total_roll_time
-    def z_position(t):
-        return z_start - 0.5*9.81*t**2 + v0*t
-    def z_speed(t):
-        return -9.81*t + v0
-    acc = v0/t2
-    # Initial full stance.
-    n1 = int(t1/dt)
-    p1 = jnp.tile(jnp.array([0,0,0.33]), (n1, 1))
-    dp1 = jnp.tile(jnp.array([0,0,0]), (n1, 1))
-    contact1 = jnp.tile(jnp.array([1,1,1,1]), (n1, 1))
-    quat1 = jnp.tile(jnp.array([1, 0, 0, 0]), (n1, 1))
-    omega1 = jnp.tile(jnp.array([0, 0, 0]), (n1, 1))
-    # Lateral support and push-off.
-    n2 = int(t2/dt)
-    p2 = jnp.tile(jnp.array([0,p1[-1,1],0.33]), (n2, 1))
-    p2 = p2.at[:,2].set(0.5*jnp.arange(n2)*dt*jnp.arange(n2)*dt*acc + 0.33)
-    p2 = p2.at[:,1].set(jnp.arange(n2)*dt*(v_lateral))
-    dp2 = jnp.tile(jnp.array([0,v_lateral,0]), (n2, 1))
-    dp2 = dp2.at[:,2].set(jnp.arange(n2)*dt*acc)
-    contact2 = jnp.tile(jnp.array([0,1,0,1]), (n2, 1))
-    # for i in range(n2):
-    #     p2 = p2.at[i,2].set(z_position(i*dt))
-    #     dp2 = dp2.at[i,2].set(z_speed(i*dt))
-    # Flight.
-    n3 = int(t3/dt)
-    p3 = jnp.tile(jnp.array([0,p2[-1,1],p2[-1,2]]), (n3, 1))
-    p3 = p3.at[:,1].set(jnp.arange(n3)*dt*(v_lateral))
-    dp3 = jnp.tile(jnp.array([0,v_lateral,0]), (n3, 1))
-    for i in range(n3):
-        p3 = p3.at[i,2].set(z_position(i*dt))
-        dp3 = dp3.at[i,2].set(z_speed(i*dt))
-    def fn(t,carry):
-        quat_new = math.quat_integrate(carry[t-1,:], jnp.array([roll_speed,0,0]), dt)
-        carry_new = carry.at[t,:].set(quat_new)
-        return carry_new
-    
-    
-    contact3 = jnp.tile(jnp.array([0,0,0,0]), (n3, 1))
-    # Landing.
-    n4 = int(t4/dt)
-    p4 = jnp.tile(jnp.array([0,p3[-1,1],z_land]), (n4, 1))
-    dp4 = jnp.tile(jnp.array([0,0,0]), (n4, 1))
-    quat5 = jnp.tile(jnp.array([1, 0, 0, 0]), (n4, 1))
-    omega5 = jnp.tile(jnp.array([0, 0, 0]), (n4, 1))
-    contact4 = jnp.tile(jnp.array([1,1,1,1]), (n4, 1))
+    b1 = t1
+    b2 = b1 + t2
+    b3 = b2 + t3
+    b4 = b3 + t4
+    i1 = int(round(b1 / dt))
+    i2 = int(round(b2 / dt))
+    i3 = int(round(b3 / dt))
+    i4 = int(round(b4 / dt))
+    node = jnp.arange(N)
 
-    init_carry = jnp.tile(jnp.array([1.0, 0.0, 0, 0]), (n2+n3+n4, 1))
-    quat234 = jax.lax.fori_loop(1, n2+n3+n4, fn, init_carry)
-    omega234 = jnp.tile(jnp.array([roll_speed, 0, 0]), (n2+n3+n4, 1))
+    def phase(start, end):
+        return jnp.clip((node - start) / (end - start), 0.0, 1.0)
 
-    n5 = N - (n1+n2+n3+n4)
+    def smoothstep(value):
+        value = jnp.clip(value, 0.0, 1.0)
+        return value * value * (3.0 - 2.0 * value)
 
-    p5 = jnp.tile(jnp.array([0,p4[-1,1],z_land]), (n5, 1))
-    dp5 = jnp.tile(jnp.array([0,0,0]), (n5, 1))
-    quat5 = jnp.tile(jnp.array([1, 0, 0, 0]), (n5, 1))
-    omega5 = jnp.tile(jnp.array([0, 0, 0]), (n5, 1))
-    contact5 = jnp.tile(jnp.array([1,1,1,1]), (n5, 1))
+    def blend(start, end, value):
+        amount = smoothstep(value)
+        return start + amount[..., None] * (end - start)
 
-    p_ref = jnp.concatenate([p1, p2, p3, p4,p5], axis=0)
-    quat_ref = jnp.concatenate([quat1,quat234,quat5], axis=0)
-    q_ref = jnp.tile(q0, (n1+n2+n3+n4+n5, 1))
-    dp_ref = jnp.concatenate([dp1, dp2, dp3, dp4,dp5], axis=0)
-    omega_ref = jnp.concatenate([omega1,omega234,omega5], axis=0)
-    foot_ref = jnp.tile(foot0, (n1+n2+n3+n4+n5, 1)) + jnp.tile(p_ref, n_contact)
-    foot_ref = foot_ref.at[:,2::3].set(jnp.zeros((n1+n2+n3+n4+n5, n_contact)))
-    contact_sequence = jnp.concatenate([contact1, contact2, contact3, contact4,contact5], axis=0)
+    def hermite(s, duration, p_start, v_start, p_end, v_end):
+        s2 = s * s
+        s3 = s2 * s
+        position = (
+            (2.0 * s3 - 3.0 * s2 + 1.0) * p_start
+            + (s3 - 2.0 * s2 + s) * duration * v_start
+            + (-2.0 * s3 + 3.0 * s2) * p_end
+            + (s3 - s2) * duration * v_end
+        )
+        velocity = (
+            (6.0 * s2 - 6.0 * s) * p_start
+            + (3.0 * s2 - 4.0 * s + 1.0) * duration * v_start
+            + (-6.0 * s2 + 6.0 * s) * p_end
+            + (3.0 * s2 - 2.0 * s) * duration * v_end
+        ) / duration
+        return position, velocity
 
-    grf_ref = jnp.zeros((N, 3*n_contact))
+    gravity = 9.81
+    takeoff_velocity_z = (
+        barrel_config.BARREL_TOUCHDOWN_HEIGHT
+        - barrel_config.BARREL_TAKEOFF_HEIGHT
+        + 0.5 * gravity * t3 * t3
+    ) / t3
+    touchdown_velocity_z = takeoff_velocity_z - gravity * t3
 
-    return jnp.concatenate([p_ref, quat_ref, q_ref, dp_ref, omega_ref, foot_ref, contact_sequence, grf_ref], axis=1), jnp.concatenate([contact_sequence, foot_ref], axis=1)
+    crouch_z, crouch_dz = hermite(
+        phase(0, i1),
+        t1,
+        barrel_config.BARREL_STANCE_HEIGHT,
+        0.0,
+        barrel_config.BARREL_CROUCH_HEIGHT,
+        0.0,
+    )
+    push_z, push_dz = hermite(
+        phase(i1, i2),
+        t2,
+        barrel_config.BARREL_CROUCH_HEIGHT,
+        0.0,
+        barrel_config.BARREL_TAKEOFF_HEIGHT,
+        takeoff_velocity_z,
+    )
+    flight_phase = phase(i2, i3)
+    flight_time = flight_phase * t3
+    flight_z = (
+        barrel_config.BARREL_TAKEOFF_HEIGHT
+        + takeoff_velocity_z * flight_time
+        - 0.5 * gravity * flight_time * flight_time
+    )
+    flight_dz = takeoff_velocity_z - gravity * flight_time
+    landing_z, landing_dz = hermite(
+        phase(i3, i4),
+        t4,
+        barrel_config.BARREL_TOUCHDOWN_HEIGHT,
+        touchdown_velocity_z,
+        barrel_config.BARREL_LANDING_HEIGHT,
+        0.0,
+    )
+    z = jnp.where(
+        node < i1,
+        crouch_z,
+        jnp.where(
+            node < i2,
+            push_z,
+            jnp.where(
+                node < i3,
+                flight_z,
+                jnp.where(node < i4, landing_z, barrel_config.BARREL_LANDING_HEIGHT),
+            ),
+        ),
+    )
+    dz = jnp.where(
+        node < i1,
+        crouch_dz,
+        jnp.where(
+            node < i2,
+            push_dz,
+            jnp.where(node < i3, flight_dz, jnp.where(node < i4, landing_dz, 0.0)),
+        ),
+    )
+
+    takeoff_y = barrel_config.BARREL_LATERAL_SPEED * t2
+    touchdown_y = takeoff_y + barrel_config.BARREL_LATERAL_SPEED * t3
+    final_y = touchdown_y + 0.5 * barrel_config.BARREL_LATERAL_SPEED * t4
+    push_y, push_dy = hermite(
+        phase(i1, i2),
+        t2,
+        0.0,
+        0.0,
+        takeoff_y,
+        barrel_config.BARREL_LATERAL_SPEED,
+    )
+    flight_y = takeoff_y + barrel_config.BARREL_LATERAL_SPEED * flight_time
+    landing_y, landing_dy = hermite(
+        phase(i3, i4),
+        t4,
+        touchdown_y,
+        barrel_config.BARREL_LATERAL_SPEED,
+        final_y,
+        0.0,
+    )
+    y = jnp.where(
+        node < i1,
+        0.0,
+        jnp.where(
+            node < i2,
+            push_y,
+            jnp.where(node < i3, flight_y, jnp.where(node < i4, landing_y, final_y)),
+        ),
+    )
+    dy = jnp.where(
+        node < i1,
+        0.0,
+        jnp.where(
+            node < i2,
+            push_dy,
+            jnp.where(
+                node < i3,
+                barrel_config.BARREL_LATERAL_SPEED,
+                jnp.where(node < i4, landing_dy, 0.0),
+            ),
+        ),
+    )
+    p_ref = jnp.stack((jnp.zeros_like(y), y, z), axis=1)
+    dp_ref = jnp.stack((jnp.zeros_like(dy), dy, dz), axis=1)
+
+    roll_end_index = int(round(barrel_config.ROLL_END_TIME / dt))
+    roll_duration = barrel_config.ROLL_END_TIME - b1
+    roll_phase = phase(i1, roll_end_index)
+    roll_fraction = smoothstep(roll_phase)
+    roll_angle = barrel_config.ROLL_DIRECTION_SIGN * 2.0 * jnp.pi * roll_fraction
+    roll_speed = (
+        barrel_config.ROLL_DIRECTION_SIGN
+        * 2.0
+        * jnp.pi
+        * 6.0
+        * roll_phase
+        * (1.0 - roll_phase)
+        / roll_duration
+    )
+    roll_speed = jnp.where(
+        (node > i1) & (node < roll_end_index), roll_speed, 0.0
+    )
+    quat_ref = jnp.stack(
+        (
+            jnp.cos(0.5 * roll_angle),
+            jnp.sin(0.5 * roll_angle),
+            jnp.zeros_like(roll_angle),
+            jnp.zeros_like(roll_angle),
+        ),
+        axis=1,
+    )
+    omega_ref = jnp.stack(
+        (roll_speed, jnp.zeros_like(roll_speed), jnp.zeros_like(roll_speed)), axis=1
+    )
+
+    q0 = jnp.asarray(q0)
+    q_crouch = barrel_config.BARREL_CROUCH_Q
+    q_push = barrel_config.BARREL_PUSH_OFF_Q
+    q_tuck = barrel_config.BARREL_TUCK_Q
+    q_touchdown = barrel_config.BARREL_TOUCHDOWN_Q
+    q_final = barrel_config.BARREL_FINAL_Q
+    q_initial = blend(q0, q_crouch, phase(0, i1))
+    q_push_phase = blend(q_crouch, q_push, phase(i1, i2))
+    tuck_in_nodes = int(round(barrel_config.BARREL_TUCK_IN_DURATION / dt))
+    tuck_out_nodes = int(round(barrel_config.BARREL_TUCK_OUT_DURATION / dt))
+    tuck_out_start = int(round(barrel_config.BARREL_TUCK_OUT_START_TIME / dt))
+    tuck_out_end = tuck_out_start + tuck_out_nodes
+    q_tuck_in = blend(q_push, q_tuck, phase(i2, i2 + tuck_in_nodes))
+    q_tuck_out = blend(q_tuck, q_touchdown, phase(tuck_out_start, tuck_out_end))
+    recovery_end = tuck_out_end + int(
+        round(barrel_config.BARREL_RECOVERY_DURATION / dt)
+    )
+    q_recovery = blend(q_touchdown, q_final, phase(tuck_out_end, recovery_end))
+    q_post_push = jnp.where(
+        (node < i2 + tuck_in_nodes)[..., None],
+        q_tuck_in,
+        jnp.where(
+            (node < tuck_out_end)[..., None],
+            q_tuck_out,
+            jnp.where((node < recovery_end)[..., None], q_recovery, q_final),
+        ),
+    )
+    q_ref = jnp.where(
+        (node < i1)[..., None],
+        q_initial,
+        jnp.where(
+            (node < i2)[..., None],
+            q_push_phase,
+            q_post_push,
+        ),
+    )
+
+    full_contact = jnp.ones((N, n_contact))
+    side_contact = jnp.tile(barrel_config.BARREL_SUPPORT_CONTACTS, (N, 1))
+    no_contact = jnp.zeros((N, n_contact))
+    contact_sequence = jnp.where(
+        (node < i1)[..., None],
+        full_contact,
+        jnp.where(
+            (node < i2)[..., None],
+            side_contact,
+            jnp.where((node < i3)[..., None], no_contact, full_contact),
+        ),
+    )
+
+    initial_feet = jnp.asarray(foot0).reshape(n_contact, 3)
+    touchdown_feet = initial_feet.at[:, 1].add(final_y)
+    touchdown_feet = touchdown_feet.at[:, 2].set(0.0)
+    foot_blend = smoothstep(phase(i2, i3))
+    foot_ref = (
+        initial_feet[None, :, :]
+        + foot_blend[:, None, None]
+        * (touchdown_feet - initial_feet)[None, :, :]
+    ).reshape(N, 3 * n_contact)
+
+    grf_ref = jnp.zeros((N, 3 * n_contact))
+    reference = jnp.concatenate(
+        (
+            p_ref,
+            quat_ref,
+            q_ref,
+            dp_ref,
+            omega_ref,
+            foot_ref,
+            contact_sequence,
+            grf_ref,
+        ),
+        axis=1,
+    )
+    parameter = jnp.concatenate((contact_sequence, foot_ref), axis=1)
+    return reference, parameter
