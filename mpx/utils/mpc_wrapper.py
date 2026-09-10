@@ -505,13 +505,14 @@ class MPCControllerWrapper:
         if not np.isfinite(qpos).all() or not np.isfinite(qvel).all():
             raise ValueError("measured state must be finite")
 
-        phase_index = int(round(float(elapsed_time) / self.config.dt))
-        phase_index = int(np.clip(phase_index, 0, self.config.N))
-        aligned_time = phase_index * self.config.dt
-        if not np.isclose(float(elapsed_time), aligned_time, atol=1e-9):
+        requested_phase_index = int(round(float(elapsed_time) / self.config.dt))
+        requested_aligned_time = requested_phase_index * self.config.dt
+        if not np.isclose(float(elapsed_time), requested_aligned_time, atol=1e-9):
             raise ValueError(
                 f"elapsed_time must align with the {self.config.dt}s MPC grid"
             )
+        phase_index = int(np.clip(requested_phase_index, 0, self.config.N))
+        aligned_time = phase_index * self.config.dt
         if (
             self._barrel_roll_phase_index is not None
             and phase_index < self._barrel_roll_phase_index

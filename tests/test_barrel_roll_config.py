@@ -7,6 +7,7 @@ from pathlib import Path
 import jax.numpy as jnp
 import mujoco
 import numpy as np
+import pytest
 
 
 MPX_ROOT = Path(__file__).resolve().parents[1]
@@ -316,3 +317,37 @@ def test_receding_horizon_update_keeps_phase_schedule_and_shifts_warm_start():
     assert third["diagnostics"]["iterations"] == 0
     assert third["diagnostics"]["warm_start_shift"] == 2
     assert np.all(third["tau"][0] == 2.0)
+
+
+def test_barrel_roll_tail_caps_reference_phase_after_validating_requested_grid():
+    controller = MPCControllerWrapper(config, use_go2_sysid=True)
+    qpos = np.concatenate((np.asarray(config.p0), np.asarray(config.quat0), np.asarray(config.q0)))
+    qvel = np.zeros(controller.model.nv)
+    controller.reset(qpos, qvel)
+
+    controller._solve = lambda _reference, _parameter, _weights, _x0, X0, U0, V0: (
+        X0,
+        U0,
+        V0,
+    )
+    controller._barrel_roll_model_evaluator = lambda *_args: (
+        jnp.array(1.0),
+        jnp.zeros((config.N + 1, config.n)),
+    )
+
+    controller.run_barrel_roll(qpos, qvel, elapsed_time=0.0)
+    horizon = controller.run_barrel_roll(
+        qpos, qvel, elapsed_time=config.HORIZON_DURATION, replan=False
+    )
+    tail = controller.run_barrel_roll(qpos, qvel, elapsed_time=2.50, replan=False)
+
+    assert horizon["diagnostics"]["phase_index"] == config.N
+    assert tail["diagnostics"]["phase_index"] == config.N
+    assert tail["diagnostics"]["elapsed_time"] == pytest.approx(
+        config.HORIZON_DURATION, abs=1.0e-12
+    )
+    assert tail["diagnostics"]["warm_start_shift"] == 0
+    np.testing.assert_array_equal(tail["reference"], horizon["reference"])
+
+    with pytest.raises(ValueError, match="align"):
+        controller.run_barrel_roll(qpos, qvel, elapsed_time=2.505, replan=False)
