@@ -3,6 +3,21 @@ from jax import numpy as jnp
 from mujoco import mjx
 from mujoco.mjx._src import math
 
+
+def mask_contact_system(matrix, rhs, contact, regularization=1e-6):
+    """Build a fixed-size constraint system containing only active contacts.
+
+    Inactive contact rows and columns are replaced by identity equations with a
+    zero right-hand side. This keeps JAX shapes static while making the solve
+    equivalent to the active-contact subsystem.
+    """
+    contact_axes = jnp.repeat(contact, 3)
+    active_outer = contact_axes[:, None] * contact_axes[None, :]
+    active_system = matrix * active_outer
+    active_system += jnp.diag(1.0 - contact_axes)
+    active_system += jnp.diag(contact_axes * regularization)
+    return active_system, rhs * contact_axes
+
 def quadruped_srbd_dynamics(mass, inertia,inertia_inv, dt, x, u, t,parameter):
     # Extract state variables
     p = x[:3]
@@ -96,15 +111,18 @@ def quadruped_wb_dynamics(model, mjx_model, contact_id, body_id, n_joints, dt, x
     # Compute the stabilization term
     baumgarte_term = -2 * alpha * g_dot
 
-    # Compute the inverse of the mass matrix projected onto the constraint Jacobian
+    # Compute the inverse of the mass matrix projected onto the constraint Jacobian.
     JT_M_invJ = J.T @ jax.scipy.linalg.cho_solve((M, False), J)
     # Compute the right-hand side of the constraint force equation
     rhs = -J.T @ jax.scipy.linalg.cho_solve((M, False), tau - D) + baumgarte_term
-    # Solve for the ground reaction forces
-    cho_JT_M_invJ = jax.scipy.linalg.cho_factor(JT_M_invJ)
-    grf = jax.scipy.linalg.cho_solve(cho_JT_M_invJ, rhs)
-    # Apply the contact forces only to the legs that are in contact
-    grf = jnp.concatenate([grf[:3]*contact[0], grf[3:6]*contact[1], grf[6:9]*contact[2], grf[9:12]*contact[3]])
+    # Solve the planned active-contact system. Solving the four-foot system and
+    # masking forces afterward incorrectly lets swing-leg constraints influence
+    # the stance-leg forces and predicted acceleration.
+    active_system, active_rhs = mask_contact_system(
+        JT_M_invJ, rhs, contact
+    )
+    cho_JT_M_invJ = jax.scipy.linalg.cho_factor(active_system)
+    grf = jax.scipy.linalg.cho_solve(cho_JT_M_invJ, active_rhs)
     # Update the velocity using the computed forces
     v = x[n_joints+7:13+2*n_joints] + jax.scipy.linalg.cho_solve((M, False), tau - D + J @ grf) * dt
     # Perform semi-implicit Euler integration to update the position and orientation

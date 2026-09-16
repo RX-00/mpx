@@ -375,6 +375,11 @@ class MPCControllerWrapper:
             step_frequency_hz=step_frequency_hz,
             step_height_m=step_height_m,
         )
+        # The trajectory generator may smoothly vary these during a command
+        # ramp.  Keep the requested values so reset() starts every rollout
+        # from the same gait definition.
+        self._configured_duty_factor = self.duty_factor
+        self._configured_step_height = self.step_height
         self.enable_planned_contact_diagnostics = bool(
             enable_planned_contact_diagnostics
         )
@@ -445,7 +450,10 @@ class MPCControllerWrapper:
                 new_X0 = jnp.concatenate([X[shift:], jnp.tile(X[-1:], (shift, 1))])
                 new_V0 = jnp.concatenate([V[shift:], jnp.tile(V[-1:], (shift, 1))])
                 tau = U[0, :n_joints]
-                q = X[0, 7:n_joints + 7]
+                # X[0] is constrained to x0, not a future position reference.
+                # Use the authoritative measured state so a bad equality solve
+                # cannot create an arbitrarily large environment action.
+                q = x0[7:n_joints + 7]
                 dq = X[1, 13 + n_joints:2 * n_joints + 13]
                 return new_U0, new_X0, new_V0,tau,q ,dq
             def unsafe_update():
@@ -453,11 +461,25 @@ class MPCControllerWrapper:
                 new_X0 = jnp.tile(x0, (self.config.N + 1, 1))
                 new_V0 = jnp.zeros((self.config.N + 1, self.config.n ))
                 tau = U0[1, :n_joints]
-                q = X0[1, 7:n_joints + 7]
+                q = x0[7:n_joints + 7]
                 dq = X0[1, 13 + n_joints:2 * n_joints + 13]
                 return new_U0, new_X0, new_V0, tau, q, dq
 
-            return jax.lax.cond(jnp.isnan(U[0,0]),unsafe_update,safe_update)
+            solution_finite = (
+                jnp.all(jnp.isfinite(U))
+                & jnp.all(jnp.isfinite(X))
+                & jnp.all(jnp.isfinite(V))
+            )
+            initial_state_consistent = jnp.max(jnp.abs(X[0] - x0)) <= 0.1
+            first_torque_plausible = jnp.max(jnp.abs(U[0, :n_joints])) <= (
+                4.0 * self.config.max_torque
+            )
+            solution_usable = (
+                solution_finite
+                & initial_state_consistent
+                & first_torque_plausible
+            )
+            return jax.lax.cond(solution_usable,safe_update,unsafe_update)
         update_and_extract = partial(update_and_extract_helper,self.config.n_joints,self.shift)
         self.update_and_extract = jax.jit(update_and_extract)
 
@@ -583,6 +605,8 @@ class MPCControllerWrapper:
         Resets the MPC controller state."
         """
         self.data.qpos = qpos
+        self.duty_factor = self._configured_duty_factor
+        self.step_height = self._configured_step_height
         # self.data.qvel = qvel
         mujoco.mj_kinematics(self.model, self.data)
         foot_op = np.array([self.data.geom_xpos[self.contact_id[i]] for i in range(self.config.n_contact)])

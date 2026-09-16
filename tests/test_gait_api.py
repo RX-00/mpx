@@ -12,6 +12,7 @@ from mpx.examples.mjx_quad import (
     _validate_args,
 )
 from mpx.utils import mpc_utils
+from mpx.utils.models import mask_contact_system
 from mpx.utils.mpc_wrapper import (
     BatchedMPCControllerWrapper,
     MPCControllerWrapper,
@@ -98,6 +99,56 @@ def test_bound_below_half_duty_factor_has_planned_flight(gait):
     assert np.any(np.all(contacts == 0, axis=1))
 
 
+def test_swing_splines_use_physical_velocity_units_and_requested_peak():
+    duration = mpc_utils.swing_duration(0.5, 3.0)
+    phases = jnp.linspace(0.0, 1.0, 201)
+
+    horizontal = mpc_utils.cubic_spline_xy(
+        0.0, 0.08, -0.4, phases, duration
+    )
+    horizontal_velocity = mpc_utils.cubic_spline_xy_dot(
+        0.0, 0.08, -0.4, phases, duration
+    )
+    vertical = mpc_utils.quartic_spline_z(
+        0.0, 0.0, 0.03, phases, duration
+    )
+    vertical_velocity = mpc_utils.quartic_spline_z_dot(
+        0.0, 0.0, 0.03, phases, duration
+    )
+
+    assert duration == pytest.approx(1.0 / 6.0)
+    assert float(horizontal[0]) == pytest.approx(0.0)
+    assert float(horizontal[-1]) == pytest.approx(0.08, abs=1e-6)
+    assert float(horizontal_velocity[0]) == pytest.approx(-0.4)
+    assert float(horizontal_velocity[-1]) == pytest.approx(0.0, abs=1e-5)
+    assert float(vertical[0]) == pytest.approx(0.0)
+    assert float(vertical[len(phases) // 2]) == pytest.approx(0.03, abs=1e-6)
+    assert float(vertical[-1]) == pytest.approx(0.0, abs=1e-6)
+    assert float(jnp.max(vertical)) == pytest.approx(0.03, abs=1e-6)
+    assert float(vertical_velocity[0]) == pytest.approx(0.7)
+    assert float(vertical_velocity[len(phases) // 2]) == pytest.approx(
+        0.0, abs=1e-5
+    )
+    assert float(vertical_velocity[-1]) == pytest.approx(0.0, abs=1e-5)
+
+
+def test_contact_system_excludes_swing_leg_constraints():
+    matrix = jnp.arange(144, dtype=jnp.float32).reshape(12, 12)
+    matrix = matrix @ matrix.T + jnp.eye(12)
+    rhs = jnp.arange(12, dtype=jnp.float32)
+
+    active_system, active_rhs = mask_contact_system(
+        matrix, rhs, jnp.array([1.0, 1.0, 0.0, 0.0]), regularization=0.0
+    )
+
+    np.testing.assert_allclose(active_system[:6, :6], matrix[:6, :6])
+    np.testing.assert_allclose(active_system[:6, 6:], 0.0)
+    np.testing.assert_allclose(active_system[6:, :6], 0.0)
+    np.testing.assert_allclose(active_system[6:, 6:], np.eye(6))
+    np.testing.assert_allclose(active_rhs[:6], rhs[:6])
+    np.testing.assert_allclose(active_rhs[6:], 0.0)
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -142,6 +193,8 @@ def test_selected_gait_survives_reset():
     qpos = np.concatenate([config_go2.p0, config_go2.quat0, config_go2.q0])
     qvel = np.zeros(6 + config_go2.n_joints)
     controller.contact_time = jnp.array([0.2, 0.2, 0.7, 0.7])
+    controller.duty_factor = 0.6536288
+    controller.step_height = 0.001
 
     controller.reset(qpos, qvel)
 
@@ -192,6 +245,29 @@ def test_planned_diagnostics_must_be_enabled():
 
     with pytest.raises(RuntimeError, match="diagnostics are disabled"):
         _ = controller.planned_contact_schedule
+
+
+def test_wrapper_rejects_inconsistent_solver_initial_state():
+    controller = MPCControllerWrapper(config_go2, gait="bound_front_first")
+    qpos = np.concatenate([config_go2.p0, config_go2.quat0, config_go2.q0])
+    qvel = np.zeros(6 + config_go2.n_joints)
+    controller.reset(qpos, qvel)
+
+    bad_x = controller.X0.at[0, 7].add(1.0)
+    bad_u = controller.U0.at[0, 0].set(10_000.0)
+    _, _, _, tau, q_des, _ = controller.update_and_extract(
+        bad_u,
+        bad_x,
+        controller.V0,
+        jnp.concatenate(
+            [qpos, qvel, controller.liftoff, jnp.zeros(3 * config_go2.n_contact)]
+        ),
+        controller.X0,
+        controller.U0,
+    )
+
+    np.testing.assert_allclose(tau, 0.0)
+    np.testing.assert_allclose(q_des, qpos[7:])
 
 
 def test_batched_wrapper_rejects_gait_overrides_explicitly():

@@ -4,6 +4,110 @@ from functools import partial
 from mujoco.mjx._src import math
 from jax.scipy.spatial.transform import Rotation
 
+
+def swing_duration(duty_factor, step_freq):
+    """Return swing duration in seconds for a normalized periodic gait."""
+    return (1.0 - duty_factor) / step_freq
+
+
+def cubic_spline_xy(current_foot, foothold, initial_velocity, phase, duration):
+    """Cubic swing position with ``initial_velocity`` expressed in m/s."""
+    initial_tangent = initial_velocity * duration
+    a0 = current_foot
+    a1 = initial_tangent
+    a2 = 3 * (foothold - current_foot) - 2 * initial_tangent
+    a3 = initial_tangent - 2 * (foothold - current_foot)
+    return a0 + a1 * phase + a2 * phase**2 + a3 * phase**3
+
+
+def cubic_spline_xy_dot(
+    current_foot, foothold, initial_velocity, phase, duration
+):
+    """Physical velocity in m/s for :func:`cubic_spline_xy`."""
+    initial_tangent = initial_velocity * duration
+    a1 = initial_tangent
+    a2 = 3 * (foothold - current_foot) - 2 * initial_tangent
+    a3 = initial_tangent - 2 * (foothold - current_foot)
+    return (a1 + 2 * a2 * phase + 3 * a3 * phase**2) / duration
+
+
+def quartic_spline_z(
+    current_foot,
+    foothold,
+    peak_height,
+    phase,
+    duration,
+    initial_velocity=0.7,
+):
+    """Swing height whose requested apex is the actual maximum.
+
+    The historical public name is retained, but the curve is now two cubic
+    Hermite segments. This guarantees a zero-velocity apex and landing. The
+    liftoff speed is clipped only when it would make the ascent non-monotonic.
+    """
+    half_duration = duration / 2.0
+    max_liftoff_velocity = 3.0 * (peak_height - current_foot) / half_duration
+    liftoff_velocity = jnp.clip(initial_velocity, 0.0, max_liftoff_velocity)
+
+    def hermite_position(start, end, start_velocity, end_velocity, local_phase):
+        h00 = 2 * local_phase**3 - 3 * local_phase**2 + 1
+        h10 = local_phase**3 - 2 * local_phase**2 + local_phase
+        h01 = -2 * local_phase**3 + 3 * local_phase**2
+        h11 = local_phase**3 - local_phase**2
+        return (
+            h00 * start
+            + h10 * half_duration * start_velocity
+            + h01 * end
+            + h11 * half_duration * end_velocity
+        )
+
+    ascent_phase = 2.0 * phase
+    descent_phase = 2.0 * phase - 1.0
+    ascent = hermite_position(
+        current_foot, peak_height, liftoff_velocity, 0.0, ascent_phase
+    )
+    descent = hermite_position(
+        peak_height, foothold, 0.0, 0.0, descent_phase
+    )
+    return jnp.where(phase <= 0.5, ascent, descent)
+
+
+def quartic_spline_z_dot(
+    current_foot,
+    foothold,
+    peak_height,
+    phase,
+    duration,
+    initial_velocity=0.7,
+):
+    """Physical velocity in m/s for :func:`quartic_spline_z`."""
+    half_duration = duration / 2.0
+    max_liftoff_velocity = 3.0 * (peak_height - current_foot) / half_duration
+    liftoff_velocity = jnp.clip(initial_velocity, 0.0, max_liftoff_velocity)
+
+    def hermite_velocity(start, end, start_velocity, end_velocity, local_phase):
+        dh00 = 6 * local_phase**2 - 6 * local_phase
+        dh10 = 3 * local_phase**2 - 4 * local_phase + 1
+        dh01 = -6 * local_phase**2 + 6 * local_phase
+        dh11 = 3 * local_phase**2 - 2 * local_phase
+        derivative_by_phase = (
+            dh00 * start
+            + dh10 * half_duration * start_velocity
+            + dh01 * end
+            + dh11 * half_duration * end_velocity
+        )
+        return derivative_by_phase / half_duration
+
+    ascent_phase = 2.0 * phase
+    descent_phase = 2.0 * phase - 1.0
+    ascent = hermite_velocity(
+        current_foot, peak_height, liftoff_velocity, 0.0, ascent_phase
+    )
+    descent = hermite_velocity(
+        peak_height, foothold, 0.0, 0.0, descent_phase
+    )
+    return jnp.where(phase <= 0.5, ascent, descent)
+
 def timer_run(duty_factor,step_freq, leg_time, dt):
     # Extract relevant fields
     # Update timer
@@ -68,6 +172,7 @@ def reference_generator(use_terrain_estimator,N,dt,n_joints,n_contact,mass,foot0
     foot_ref = jnp.tile(foot, (N+1, 1))
     foot0_projected = jnp.tile(p, n_contact) + foot0 @ jax.scipy.linalg.block_diag(*([Ryaw] * n_contact)).T
     grf_ref = jnp.zeros((N+1, 3*n_contact))
+    swing_duration_s = swing_duration(duty_factor, step_freq)
 
     #Estimate Early contact
     des_contact, current_timer = timer_run(duty_factor, step_freq, t_timer, dt)
@@ -99,29 +204,12 @@ def reference_generator(use_terrain_estimator,N,dt,n_joints,n_contact,mass,foot0
         foothold_x = calc_foothold(0)
         foothold_y = calc_foothold(1)
 
-        def cubic_splineXY(current_foot, foothold,initial_velocity,val):
-            a0 = current_foot
-            a1 = initial_velocity
-            a2 = 3*(foothold - current_foot) - 2*initial_velocity
-            a3 = initial_velocity - 2*(foothold - current_foot)
-            return a0 + a1*val + a2*val**2 + a3*val**3
-
-        def cubic_splineZ(current_foot, foothold, step_height,val):
-            
-            initial_speed = 0.7
-
-            a = 16*step_height - 8*foothold - 8*current_foot - 2*initial_speed
-            b = 5*initial_speed + 14*foothold + 18*current_foot - 32*step_height
-            c = 16*step_height - 5*foothold - 11*current_foot - 4*initial_speed
-            d = initial_speed
-            e = current_foot
-            return a*val**4 + b*val**3 + c*val**2 + d*val + e
-        
         initial_speed = - ref_lin_vel / (jnp.linalg.norm(ref_lin_vel) + 1e-6) * clearence_speed
+        swing_phase = (new_t-duty_factor)/(1-duty_factor)
 
-        new_foot_x = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,::3], cubic_splineXY(liftoff_x, foothold_x,initial_speed[0],(new_t-duty_factor)/(1-duty_factor)))
-        new_foot_y = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,1::3], cubic_splineXY(liftoff_y, foothold_y,initial_speed[1],(new_t-duty_factor)/(1-duty_factor)))
-        new_foot_z = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,2::3], cubic_splineZ(liftoff_z,liftoff_z,liftoff_z + step_height,(new_t-duty_factor)/(1-duty_factor)))
+        new_foot_x = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,::3], cubic_spline_xy(liftoff_x, foothold_x,initial_speed[0],swing_phase,swing_duration_s))
+        new_foot_y = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,1::3], cubic_spline_xy(liftoff_y, foothold_y,initial_speed[1],swing_phase,swing_duration_s))
+        new_foot_z = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,2::3], quartic_spline_z(liftoff_z,liftoff_z,liftoff_z + step_height,swing_phase,swing_duration_s))
 
         new_foot = new_foot.at[t,::3].set(new_foot_x)
         new_foot = new_foot.at[t,1::3].set(new_foot_y)
@@ -172,6 +260,7 @@ def reference_generator_srbd(use_terrain_estimator,N,dt,n_contact,mass,foot0,t_t
     foot_ref_dot = jnp.zeros(((N+1), 3*n_contact))
     foot0_projected = jnp.tile(p, n_contact) + foot0 @ jax.scipy.linalg.block_diag(*([Ryaw] * n_contact)).T
     grf_ref = jnp.zeros((N+1, 3*n_contact))
+    swing_duration_s = swing_duration(duty_factor, step_freq)
 
     #Estimate Early contact
     des_contact, current_timer = timer_run(duty_factor, step_freq, t_timer, dt)
@@ -202,50 +291,18 @@ def reference_generator_srbd(use_terrain_estimator,N,dt,n_contact,mass,foot0,t_t
         foothold_x = calc_foothold(0)
         foothold_y = calc_foothold(1)
 
-        def cubic_splineXY(current_foot, foothold,initial_velocity,val):
-            a0 = current_foot
-            a1 = initial_velocity
-            a2 = 3*(foothold - current_foot) - 2*initial_velocity
-            a3 = initial_velocity - 2*(foothold - current_foot)
-            return a0 + a1*val + a2*val**2 + a3*val**3
-
-        def cubic_splineZ(current_foot, foothold, step_height,val):
-            
-            initial_speed = 0.7
-
-            a = 16*step_height - 8*foothold - 8*current_foot - 2*initial_speed
-            b = 5*initial_speed + 14*foothold + 18*current_foot - 32*step_height
-            c = 16*step_height - 5*foothold - 11*current_foot - 4*initial_speed
-            d = initial_speed
-            e = current_foot
-            return a*val**4 + b*val**3 + c*val**2 + d*val + e
-
-        def cubic_splineXY_dot(current_foot, foothold,initial_velocity,val):
-            a1 = initial_velocity
-            a2 = 3*(foothold - current_foot) - 2*initial_velocity
-            a3 = initial_velocity - 2*(foothold - current_foot)
-            return 2*a2*val + 3*a3*val**2 + a1
-
-        def cubic_splineZ_dot(current_foot, foothold, step_height,val):
-            
-            initial_speed = 0.7
-            a = 16*step_height - 8*foothold - 8*current_foot - 2*initial_speed
-            b = 5*initial_speed + 14*foothold + 18*current_foot - 32*step_height
-            c = 16*step_height - 5*foothold - 11*current_foot - 4*initial_speed
-            d = initial_speed
-            return 4*a*val**3 + 3*b*val**2 + 2*c*val + d
-
-        new_foot_x = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,::3], cubic_splineXY(liftoff_x, foothold_x,initial_speed[0],(new_t-duty_factor)/(1-duty_factor)))
-        new_foot_y = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,1::3], cubic_splineXY(liftoff_y, foothold_y,initial_speed[1],(new_t-duty_factor)/(1-duty_factor)))
-        new_foot_z = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,2::3], cubic_splineZ(liftoff_z,liftoff_z,liftoff_z + step_height,(new_t-duty_factor)/(1-duty_factor)))
+        swing_phase = (new_t-duty_factor)/(1-duty_factor)
+        new_foot_x = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,::3], cubic_spline_xy(liftoff_x, foothold_x,initial_speed[0],swing_phase,swing_duration_s))
+        new_foot_y = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,1::3], cubic_spline_xy(liftoff_y, foothold_y,initial_speed[1],swing_phase,swing_duration_s))
+        new_foot_z = jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), new_foot[t-1,2::3], quartic_spline_z(liftoff_z,liftoff_z,liftoff_z + step_height,swing_phase,swing_duration_s))
 
         new_foot = new_foot.at[t,::3].set(new_foot_x)
         new_foot = new_foot.at[t,1::3].set(new_foot_y)
         new_foot = new_foot.at[t,2::3].set(new_foot_z)
 
-        new_foot_dot = new_foot_dot.at[t,::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, cubic_splineXY_dot(liftoff_x, foothold_x,initial_speed[0],(new_t-duty_factor)/(1-duty_factor))))
-        new_foot_dot = new_foot_dot.at[t,1::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, cubic_splineXY_dot(liftoff_y, foothold_y,initial_speed[1],(new_t-duty_factor)/(1-duty_factor))))
-        new_foot_dot = new_foot_dot.at[t,2::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, cubic_splineZ_dot(liftoff_z,liftoff_z,liftoff_z + step_height,(new_t-duty_factor)/(1-duty_factor))))
+        new_foot_dot = new_foot_dot.at[t,::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, cubic_spline_xy_dot(liftoff_x, foothold_x,initial_speed[0],swing_phase,swing_duration_s)))
+        new_foot_dot = new_foot_dot.at[t,1::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, cubic_spline_xy_dot(liftoff_y, foothold_y,initial_speed[1],swing_phase,swing_duration_s)))
+        new_foot_dot = new_foot_dot.at[t,2::3].set(jnp.where(jnp.logical_or(new_contact_sequence>0,early_contact==1), 0, quartic_spline_z_dot(liftoff_z,liftoff_z,liftoff_z + step_height,swing_phase,swing_duration_s)))
 
         # new_foot_ddot = new_foot_ddot.at[t,::3].set(jnp.where(new_contact_sequence>0, 0, cubic_splineXY_ddot(liftoff_x, foothold_x,(new_t-duty_factor)/(1-duty_factor))))
         # new_foot_ddot = new_foot_ddot.at[t,1::3].set(jnp.where(new_contact_sequence>0, 0, cubic_splineXY_ddot(liftoff_y, foothold_y,(new_t-duty_factor)/(1-duty_factor))))
