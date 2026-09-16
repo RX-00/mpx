@@ -17,7 +17,7 @@ dependencies = [
     "mujoco",
     "mujoco-mjx",
     "gym-quadruped",
-    "trajax @ git+https://github.com/google/trajax"
+    "trajax @ git+https://github.com/google/trajax@c94a637c5a397b3d4100153f25b4b165507b5b20"
 ]
 
 [project.urls]
